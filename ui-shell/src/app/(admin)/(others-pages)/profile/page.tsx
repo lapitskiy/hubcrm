@@ -1,3 +1,4 @@
+import MessengerCard from "@/components/user-profile/MessengerCard";
 import UserInfoCard from "@/components/user-profile/UserInfoCard";
 import UserMetaCard from "@/components/user-profile/UserMetaCard";
 import UserAchievementsCard from "@/components/user-profile/UserAchievementsCard";
@@ -20,6 +21,7 @@ export default function Profile() {
         <div className="space-y-6">
           <UserMetaCard />
           <UserInfoCard />
+          <MessengerCard />
           <UserAchievementsCard />
         </div>
       </div>

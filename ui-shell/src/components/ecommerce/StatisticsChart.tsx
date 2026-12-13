@@ -68,7 +68,7 @@ export default function StatisticsChart() {
       setError(null);
       try {
         const token = (window as any).__hubcrmAccessToken || "";
-        const headers = token ? { authorization: `Bearer ${token}` } : {};
+        const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
         const [byKindResp, totalResp] = await Promise.all([
           fetch(`${base}/orders/orders/stats/monthly-orders-by-kind`, {
             cache: "no-store",

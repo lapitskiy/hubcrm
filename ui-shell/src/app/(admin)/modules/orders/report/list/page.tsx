@@ -3,13 +3,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import PageBreadcrumb from "@/components/common/PageBreadCrumb";
 import Button from "@/components/ui/button/Button";
-import { Dropdown } from "@/components/ui/dropdown/Dropdown";
-import { DropdownItem } from "@/components/ui/dropdown/DropdownItem";
 import DatePicker from "@/components/form/date-picker";
 import { Table, TableBody, TableCell, TableHeader, TableRow } from "@/components/ui/table";
 import { getGatewayBaseUrl } from "@/lib/gateway";
+import { orderPaymentMethodsForPrint } from "@/lib/orderPaymentMethod";
 import { getKeycloak } from "@/lib/keycloak";
-import { ChevronDownIcon } from "@/icons/index";
 import { useSearchParams } from "next/navigation";
 
 type WarehouseOption = {
@@ -30,6 +28,11 @@ type UserLite = {
   full_name: string;
 };
 
+type ConsumableItem = {
+  name: string;
+  amount: number;
+};
+
 type ReportSummary = {
   id: string;
   report_number: number;
@@ -41,12 +44,19 @@ type ReportSummary = {
   total_cash_remainder: number;
   salary_cash_from_change: number;
   salary_cash_from_revenue: number;
+  cash_amount: number;
+  cashless_amount: number;
+  consumables?: ConsumableItem[];
   checked_by_admin_uuid?: string | null;
   checked_at?: string | null;
   created_by_uuid?: string | null;
   created_by_name?: string;
   issue_kind?: string | null;
   created_at: string;
+  work_start_time: string;
+  work_end_time: string;
+  late_start_reason?: string | null;
+  early_end_reason?: string | null;
 };
 
 type ReportLine = {
@@ -57,12 +67,22 @@ type ReportLine = {
   service_object_name: string;
   work_type_name: string;
   revenue: number;
+  paid_revenue: number;
+  prepayment?: number;
   cost_price: number;
   comment: string;
   profit_percent: number;
   is_old_order: boolean;
   sort_order: number;
 };
+
+function isUnpaidLine(line: ReportLine): boolean {
+  return (
+    !line.is_old_order &&
+    Number(line.paid_revenue || 0) <= 0.005 &&
+    Number(line.prepayment || 0) <= 0.005
+  );
+}
 
 type OrderItem = {
   id: string;
@@ -110,6 +130,31 @@ type ReportDetail = ReportSummary & {
   missing_day_orders: MissingReportOrder[];
 };
 
+type StaffViolationComment = {
+  id: string;
+  user_uuid: string;
+  user_name: string;
+  comment: string;
+  created_at: string;
+};
+
+type StaffViolationPoint = {
+  id: string;
+  chapter_no: number;
+  article_no: number;
+  point_no: number;
+  description: string;
+};
+
+type StaffViolation = {
+  id: string;
+  created_by_name: string;
+  created_at: string;
+  comment: string;
+  kpk_points: StaffViolationPoint[];
+  comments: StaffViolationComment[];
+};
+
 type ReportIssueHistoryItem = {
   id: string;
   issue_kind: string;
@@ -152,19 +197,12 @@ type ReportFeedItem =
       created_by_name: string;
     };
 
-type PrintFormListItem = {
-  id: string;
-  title: string;
-  category_id?: string | null;
-  category_name?: string;
-  page_width_mm: number;
-  page_height_mm: number;
-  page_margin_mm: number;
-  page_auto_height: boolean;
-  page_offset_x_mm?: number | null;
-  page_offset_y_mm?: number | null;
-  page_rotation_deg?: number | null;
-  updated_at: string;
+type ScenarioBinding = {
+  scenario_key: string;
+  label: string;
+  form_id: string | null;
+  form_title: string;
+  qz_enabled: boolean;
 };
 
 type ReportListResponse = {
@@ -179,6 +217,7 @@ type ListFilters = {
   report_date: string;
   warehouse_id: string;
   created_by_uuid: string;
+  report_ids: string;
 };
 
 function getToken(): string {
@@ -243,6 +282,7 @@ export default function OrdersReportListPage() {
   const base = useMemo(() => getGatewayBaseUrl(), []);
   const searchParams = useSearchParams();
   const initialOpenReportId = String(searchParams.get("open_report_id") || "").trim();
+  const initialReportIds = String(searchParams.get("report_ids") || "").trim();
   const [items, setItems] = useState<ReportSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -251,6 +291,7 @@ export default function OrdersReportListPage() {
   const [openReportId, setOpenReportId] = useState<string | null>(null);
   const [pendingOpenReportId, setPendingOpenReportId] = useState(initialOpenReportId);
   const [detailById, setDetailById] = useState<Record<string, ReportDetail | undefined>>({});
+  const [staffViolationsByReport, setStaffViolationsByReport] = useState<Record<string, StaffViolation[]>>({});
   const [detailLoadingById, setDetailLoadingById] = useState<Record<string, boolean>>({});
   const [detailErrorById, setDetailErrorById] = useState<Record<string, string>>({});
   const [issueHistoryByReport, setIssueHistoryByReport] = useState<Record<string, ReportIssueHistoryItem[]>>({});
@@ -265,10 +306,8 @@ export default function OrdersReportListPage() {
   const [commentDraftOpenByReport, setCommentDraftOpenByReport] = useState<Record<string, boolean>>({});
   const [commentDraftTextByReport, setCommentDraftTextByReport] = useState<Record<string, string>>({});
   const [commentSavingByReport, setCommentSavingByReport] = useState<Record<string, boolean>>({});
-  const [printForms, setPrintForms] = useState<PrintFormListItem[]>([]);
-  const [printFormsLoading, setPrintFormsLoading] = useState(false);
-  const [printFormsError, setPrintFormsError] = useState("");
-  const [printDropdownReportId, setPrintDropdownReportId] = useState<string | null>(null);
+  const [printBindings, setPrintBindings] = useState<ScenarioBinding[]>([]);
+  const [printBindingsError, setPrintBindingsError] = useState("");
   const [warehouseOptions, setWarehouseOptions] = useState<WarehouseOption[]>([]);
   const [warehouseById, setWarehouseById] = useState<Record<string, WarehouseOption>>({});
   const [isSuperadmin, setIsSuperadmin] = useState(false);
@@ -287,12 +326,25 @@ export default function OrdersReportListPage() {
     report_date: "",
     warehouse_id: "",
     created_by_uuid: "",
+    report_ids: initialReportIds,
   });
   const [appliedFilters, setAppliedFilters] = useState<ListFilters>({
     report_date: "",
     warehouse_id: "",
     created_by_uuid: "",
+    report_ids: initialReportIds,
   });
+
+  // Next.js делает soft-navigation при переходе по меню на тот же путь без query —
+  // searchParams меняется, но useState с initial*-значениями не перечитывается. Синхронизируем явно,
+  // иначе старый report_ids/open_report_id из прошлой ссылки остаётся навсегда.
+  useEffect(() => {
+    const urlReportIds = String(searchParams.get("report_ids") || "").trim();
+    const urlOpenReportId = String(searchParams.get("open_report_id") || "").trim();
+    setPendingOpenReportId(urlOpenReportId);
+    setDraftFilters((prev) => ({ ...prev, report_ids: urlReportIds }));
+    setAppliedFilters((prev) => ({ ...prev, report_ids: urlReportIds }));
+  }, [searchParams]);
 
   const parseJwtPayload = (token: string): any => {
     try {
@@ -324,7 +376,7 @@ export default function OrdersReportListPage() {
         // Keep empty token; request will fail with a clear error.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   }, []);
 
   useEffect(() => {
@@ -336,18 +388,17 @@ export default function OrdersReportListPage() {
 
   useEffect(() => {
     (async () => {
-      setPrintFormsLoading(true);
-      setPrintFormsError("");
+      setPrintBindingsError("");
       try {
-        const formsResp = await fetch(`${base}/documents/print/forms?limit=500`, {
+        const bindingsResp = await fetch(`${base}/documents/print/scenario-bindings`, {
           cache: "no-store",
           headers: await authHeaders(),
         });
-        if (!formsResp.ok) {
-          const body = await formsResp.text().catch(() => "");
-          throw new Error(`Не удалось загрузить формы печати: ${formsResp.status} ${body}`);
+        if (!bindingsResp.ok) {
+          const body = await bindingsResp.text().catch(() => "");
+          throw new Error(`Не удалось загрузить привязки форм печати: ${bindingsResp.status} ${body}`);
         }
-        setPrintForms(((await formsResp.json()) as PrintFormListItem[]) || []);
+        setPrintBindings(((await bindingsResp.json()) as ScenarioBinding[]) || []);
 
         const resp = await fetch(`${base}/warehouses/warehouses/accessible`, {
           cache: "no-store",
@@ -363,9 +414,7 @@ export default function OrdersReportListPage() {
           }, {})
         );
       } catch (e: any) {
-        setPrintFormsError(e?.message || "Не удалось загрузить формы печати.");
-      } finally {
-        setPrintFormsLoading(false);
+        setPrintBindingsError(e?.message || "Не удалось загрузить привязки форм печати.");
       }
     })();
   }, [authHeaders, base]);
@@ -406,6 +455,7 @@ export default function OrdersReportListPage() {
         if (filters.report_date) qs.set("report_date", filters.report_date);
         if (filters.warehouse_id) qs.set("warehouse_id", filters.warehouse_id);
         if (filters.created_by_uuid) qs.set("created_by_uuid", filters.created_by_uuid);
+        if (filters.report_ids) qs.set("report_ids", filters.report_ids);
         const resp = await fetch(`${base}/orders/report/reports?${qs.toString()}`, {
           cache: "no-store",
           headers: await authHeaders(),
@@ -443,9 +493,10 @@ export default function OrdersReportListPage() {
       setDetailLoadingById((prev) => ({ ...prev, [reportId]: true }));
       setDetailErrorById((prev) => ({ ...prev, [reportId]: "" }));
       try {
+        const headers = await authHeaders();
         const resp = await fetch(`${base}/orders/report/reports/${encodeURIComponent(reportId)}`, {
           cache: "no-store",
-          headers: await authHeaders(),
+          headers,
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
@@ -453,6 +504,16 @@ export default function OrdersReportListPage() {
         }
         const payload = (await resp.json()) as ReportDetail;
         setDetailById((prev) => ({ ...prev, [reportId]: payload }));
+        const staffResp = await fetch(`${base}/staff/staff/violations/report-comments/${encodeURIComponent(reportId)}`, {
+          cache: "no-store",
+          headers,
+        });
+        if (!staffResp.ok) {
+          const body = await staffResp.text().catch(() => "");
+          throw new Error(`Не удалось загрузить ответы на нарушения: ${staffResp.status} ${body}`);
+        }
+        const staffViolations = (await staffResp.json()) as StaffViolation[];
+        setStaffViolationsByReport((prev) => ({ ...prev, [reportId]: staffViolations }));
       } catch (e: any) {
         setDetailErrorById((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось загрузить детали отчёта." }));
       } finally {
@@ -474,12 +535,12 @@ export default function OrdersReportListPage() {
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
-          throw new Error(`Не удалось загрузить проблемы отчёта: ${resp.status} ${body}`);
+          throw new Error(`Не удалось загрузить отметки отчёта: ${resp.status} ${body}`);
         }
         const payload = ((await resp.json()) as ReportIssueHistoryItem[]) || [];
         setIssueHistoryByReport((prev) => ({ ...prev, [reportId]: payload }));
       } catch (e: any) {
-        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось загрузить проблемы отчёта." }));
+        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось загрузить отметки отчёта." }));
       } finally {
         setIssueHistoryLoadingByReport((prev) => ({ ...prev, [reportId]: false }));
       }
@@ -537,8 +598,9 @@ export default function OrdersReportListPage() {
   );
 
   const onApplyFilters = useCallback(async () => {
-    setAppliedFilters(draftFilters);
-    await load(1, draftFilters);
+    const next = { ...draftFilters, report_ids: "" };
+    setAppliedFilters(next);
+    await load(1, next);
   }, [draftFilters, load]);
 
   const renderTemplate = (html: string, ctx: Record<string, string>) => {
@@ -623,8 +685,11 @@ export default function OrdersReportListPage() {
   };
 
   const buildReportPrintCtx = (detail: ReportDetail, lineToText: (line: ReportLine) => string): Record<string, string> => {
-    const dayLines = (detail.lines || []).filter((line) => !line.is_old_order);
+    const dayLines = (detail.lines || []).filter((line) => !line.is_old_order && !isUnpaidLine(line));
+    const unpaidLines = (detail.lines || []).filter(isUnpaidLine);
     const oldLines = (detail.lines || []).filter((line) => !!line.is_old_order);
+    const consumablesList = detail.consumables || [];
+    const consumablesTotal = consumablesList.reduce((sum, c) => sum + Number(c.amount || 0), 0);
     return {
       report_number: String(detail.report_number ?? ""),
       report_date: String(detail.report_date || ""),
@@ -636,9 +701,17 @@ export default function OrdersReportListPage() {
       total_cash_remainder: formatMoney(detail.total_cash_remainder),
       salary_cash_from_change: formatMoney(detail.salary_cash_from_change),
       salary_cash_from_revenue: formatMoney(detail.salary_cash_from_revenue),
-      issue_kind: detail.issue_kind === "problem" ? "Проблема" : "",
+      consumables_amount: formatMoney(consumablesTotal),
+      consumables_text: consumablesList.map((c) => `${c.name}: ${formatMoney(c.amount)}`).join("; "),
+      work_start_time: String(detail.work_start_time || ""),
+      work_end_time: String(detail.work_end_time || ""),
+      work_time: `${detail.work_start_time || "-"}–${detail.work_end_time || "-"}`,
+      late_start_reason: String(detail.late_start_reason || ""),
+      early_end_reason: String(detail.early_end_reason || ""),
+      issue_kind: detail.issue_kind === "problem" ? "Внимание" : "",
       day_lines_text: formatPrintLines(dayLines, lineToText),
       old_lines_text: formatPrintLines(oldLines, lineToText),
+      unpaid_lines_text: formatPrintLines(unpaidLines, lineToText),
       all_lines_text: formatPrintLines(detail.lines || [], lineToText),
     };
   };
@@ -717,7 +790,7 @@ export default function OrdersReportListPage() {
       warehouse_qr_yandex_svg_raw: String(warehouse?.qr_yandex_svg || ""),
       warehouse_qr_vk_svg_raw: String(warehouse?.qr_vk_svg || ""),
       warehouse_qr_telegram_svg_raw: String(warehouse?.qr_telegram_svg || ""),
-      payment_method: financeLines?.[0]?.payment_method === "card" ? "Оплата по карте" : financeLines?.[0]?.payment_method === "cash" ? "Наличкой" : "",
+      payment_method: orderPaymentMethodsForPrint(financeLines || []),
       is_paid: financeLines?.some((line) => line.is_paid) ? "Да" : "Нет",
       total_amount: String(totalAmount),
       lines_text: linesTextHtml,
@@ -729,7 +802,7 @@ export default function OrdersReportListPage() {
       const issueItems: ReportFeedItem[] = (issueHistoryByReport[reportId] || []).map((entry) => ({
         id: `issue-${entry.id}`,
         kind: "issue",
-        title: entry.issue_kind === "problem" ? "Проблема" : entry.issue_kind,
+        title: entry.issue_kind === "problem" ? "Внимание" : entry.issue_kind,
         description: entry.reason,
         created_at: entry.created_at,
         created_by_name: entry.created_by_name || "",
@@ -817,7 +890,7 @@ export default function OrdersReportListPage() {
     async (reportId: string) => {
       const reason = String(issueDraftTextByReport[reportId] || "").trim();
       if (!reason) {
-        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: "Описание проблемы не должно быть пустым." }));
+        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: "Комментарий не должен быть пустым." }));
         return;
       }
       setIssueSavingByReport((prev) => ({ ...prev, [reportId]: true }));
@@ -833,7 +906,7 @@ export default function OrdersReportListPage() {
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
-          throw new Error(`Не удалось сохранить проблему: ${resp.status} ${body}`);
+          throw new Error(`Не удалось сохранить отметку: ${resp.status} ${body}`);
         }
         setItems((prev) => prev.map((item) => (item.id === reportId ? { ...item, issue_kind: "problem" } : item)));
         setDetailById((prev) =>
@@ -842,7 +915,7 @@ export default function OrdersReportListPage() {
         await loadIssueHistory(reportId, true);
         onCancelIssue(reportId);
       } catch (e: any) {
-        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось сохранить проблему." }));
+        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось сохранить отметку." }));
       } finally {
         setIssueSavingByReport((prev) => ({ ...prev, [reportId]: false }));
       }
@@ -865,7 +938,7 @@ export default function OrdersReportListPage() {
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
-          throw new Error(`Не удалось снять проблему: ${resp.status} ${body}`);
+          throw new Error(`Не удалось закрыть вопрос: ${resp.status} ${body}`);
         }
         setItems((prev) => prev.map((item) => (item.id === reportId ? { ...item, issue_kind: null } : item)));
         setDetailById((prev) =>
@@ -873,7 +946,7 @@ export default function OrdersReportListPage() {
         );
         setConfirmClearProblemByReport((prev) => ({ ...prev, [reportId]: false }));
       } catch (e: any) {
-        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось снять проблему." }));
+        setIssueHistoryErrorByReport((prev) => ({ ...prev, [reportId]: e?.message || "Не удалось закрыть вопрос." }));
       } finally {
         setIssueSavingByReport((prev) => ({ ...prev, [reportId]: false }));
       }
@@ -944,7 +1017,6 @@ export default function OrdersReportListPage() {
 
   const onPrintWithForm = async (report: ReportSummary, formId: string) => {
       setError("");
-      setPrintDropdownReportId(null);
       const w = window.open("about:blank", "_blank");
       try {
         if (!w) throw new Error("popup blocked");
@@ -1076,13 +1148,18 @@ export default function OrdersReportListPage() {
       }
   };
 
-  const renderLinesTable = (lines: ReportLine[], dayCoverage?: { inReport: number; total: number }) => {
+  const renderLinesTable = (
+    lines: ReportLine[],
+    dayCoverage?: { inReport: number; total: number },
+    showNominalTotal = false
+  ) => {
     const linesTotals = lines.reduce(
       (acc, line) => ({
         revenue: acc.revenue + Number(line.revenue || 0),
+        paidRevenue: acc.paidRevenue + Number(line.paid_revenue || 0),
         costPrice: acc.costPrice + Number(line.cost_price || 0),
       }),
-      { revenue: 0, costPrice: 0 }
+      { revenue: 0, paidRevenue: 0, costPrice: 0 }
     );
 
     return (
@@ -1140,7 +1217,12 @@ export default function OrdersReportListPage() {
                   {line.work_type_name || "-"}
                 </TableCell>
                 <TableCell className="px-5 py-4 text-start text-theme-sm text-gray-500 dark:text-gray-400">
-                  {formatMoney(line.revenue)}
+                  <div>{formatMoney(line.revenue)}</div>
+                  {Number(line.paid_revenue || 0) !== Number(line.revenue || 0) ? (
+                    <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      В выручке: {formatMoney(line.paid_revenue)}
+                    </div>
+                  ) : null}
                 </TableCell>
                 <TableCell className="px-5 py-4 text-start text-theme-sm text-gray-500 dark:text-gray-400">
                   {formatMoney(line.cost_price)}
@@ -1157,17 +1239,17 @@ export default function OrdersReportListPage() {
               <TableCell className="px-5 py-4 text-start text-theme-sm text-gray-800 dark:text-white/90">
                 Итого: {dayCoverage ? `${dayCoverage.inReport}/${dayCoverage.total}` : lines.length}
               </TableCell>
-              <TableCell className="px-5 py-4" />
-              <TableCell className="px-5 py-4" />
-              <TableCell className="px-5 py-4" />
+              <TableCell className="px-5 py-4">&nbsp;</TableCell>
+              <TableCell className="px-5 py-4">&nbsp;</TableCell>
+              <TableCell className="px-5 py-4">&nbsp;</TableCell>
               <TableCell className="px-5 py-4 text-start text-theme-sm text-gray-800 dark:text-white/90">
-                {formatMoney(linesTotals.revenue)}
+                <div>{formatMoney(showNominalTotal ? linesTotals.revenue : linesTotals.paidRevenue)}</div>
               </TableCell>
               <TableCell className="px-5 py-4 text-start text-theme-sm text-gray-800 dark:text-white/90">
                 {formatMoney(linesTotals.costPrice)}
               </TableCell>
-              <TableCell className="px-5 py-4" />
-              <TableCell className="px-5 py-4" />
+              <TableCell className="px-5 py-4">&nbsp;</TableCell>
+              <TableCell className="px-5 py-4">&nbsp;</TableCell>
             </TableRow>
           </TableBody>
         </Table>
@@ -1292,6 +1374,9 @@ export default function OrdersReportListPage() {
                       Из размена на ЗП
                     </TableCell>
                     <TableCell isHeader className="px-5 py-3 text-start text-theme-xs font-medium text-gray-500 dark:text-gray-400">
+                      Расходники
+                    </TableCell>
+                    <TableCell isHeader className="px-5 py-3 text-start text-theme-xs font-medium text-gray-500 dark:text-gray-400">
                       Создан
                     </TableCell>
                   </TableRow>
@@ -1300,7 +1385,13 @@ export default function OrdersReportListPage() {
                   {items.map((item, index) => {
                     const isOpen = openReportId === item.id;
                     const detail = detailById[item.id];
-                    const dayLines = (detail?.lines || []).filter((line) => !line.is_old_order);
+                    const itemConsumables = detail?.consumables ?? item.consumables ?? [];
+                    const itemConsumablesTotal = itemConsumables.reduce(
+                      (sum, c) => sum + Number(c.amount || 0),
+                      0
+                    );
+                    const dayLines = (detail?.lines || []).filter((line) => !line.is_old_order && !isUnpaidLine(line));
+                    const unpaidLines = (detail?.lines || []).filter(isUnpaidLine);
                     const oldLines = (detail?.lines || []).filter((line) => !!line.is_old_order);
                     const feedItems = buildFeedItems(item.id, detail);
                     const issueKind = item.issue_kind || null;
@@ -1333,7 +1424,7 @@ export default function OrdersReportListPage() {
                               ) : null}
                               {hasProblemMark ? (
                                 <span className="inline-flex items-center rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-medium text-red-700 dark:bg-red-500/15 dark:text-red-300">
-                                  Проблема
+                                  Внимание
                                 </span>
                               ) : null}
                             </div>
@@ -1351,19 +1442,23 @@ export default function OrdersReportListPage() {
                             {formatMoney(item.salary_cash_from_change)}
                           </td>
                           <td className="px-5 py-4 text-start text-theme-sm text-gray-500 dark:text-gray-400">
+                            {itemConsumables.length ? formatMoney(itemConsumablesTotal) : "-"}
+                          </td>
+                          <td className="px-5 py-4 text-start text-theme-sm text-gray-500 dark:text-gray-400">
                             {new Date(item.created_at).toLocaleString("ru-RU")}
                           </td>
                         </tr>
                         {isOpen ? (
                           <tr className={hasProblemMark ? "bg-red-50 dark:bg-red-500/10" : reportToneClass}>
-                            <td colSpan={6} className="px-5 py-4 text-start text-theme-sm text-gray-700 dark:text-gray-300">
+                            <td colSpan={7} className="px-5 py-4 text-start text-theme-sm text-gray-700 dark:text-gray-300">
+                              <div className="mb-6 h-2 w-full rounded-full bg-brand-500 shadow-sm dark:bg-brand-400" />
                               {detailLoadingById[item.id] ? (
                                 <div className="text-sm text-gray-500 dark:text-gray-400">Загрузка деталей...</div>
                               ) : detailErrorById[item.id] ? (
                                 <div className="text-sm text-red-600">Ошибка: {detailErrorById[item.id]}</div>
                               ) : detail ? (
                                 <div className="space-y-6">
-                                  <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+                                  <div className="grid grid-cols-1 gap-4 md:grid-cols-5">
                                     <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
                                       <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">Выручка</div>
                                       <div className="mt-2 text-lg font-semibold text-gray-800 dark:text-white/90">
@@ -1390,60 +1485,109 @@ export default function OrdersReportListPage() {
                                         {formatMoney(detail.salary_cash_from_change)}
                                       </div>
                                     </div>
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
+                                      <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                                        Расходники
+                                      </div>
+                                      <div className="mt-2 text-lg font-semibold text-gray-800 dark:text-white/90">
+                                        {formatMoney(itemConsumablesTotal)}
+                                      </div>
+                                    </div>
                                   </div>
+
+                                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
+                                      <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">Нал (остаток в кассе)</div>
+                                      <div className="mt-2 text-lg font-semibold text-gray-800 dark:text-white/90">{formatMoney(detail.cash_amount)}</div>
+                                    </div>
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
+                                      <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">Безнал (чеки)</div>
+                                      <div className="mt-2 text-lg font-semibold text-gray-800 dark:text-white/90">{formatMoney(detail.cashless_amount)}</div>
+                                    </div>
+                                  </div>
+
+                                  {itemConsumables.length ? (
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
+                                      <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                                        Расходники (вычтены из остатка в кассе)
+                                      </div>
+                                      <div className="mt-2 space-y-1 text-sm text-gray-800 dark:text-white/90">
+                                        {itemConsumables.map((c, cIdx) => (
+                                          <div key={cIdx} className="flex items-center justify-between gap-4">
+                                            <span>{c.name || "Без описания"}</span>
+                                            <span className="font-semibold">{formatMoney(c.amount)}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ) : null}
+
+                                  <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900">
+                                    <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                                      Рабочее время
+                                    </div>
+                                    <div className="mt-2 text-lg font-semibold text-gray-800 dark:text-white/90">
+                                      {detail.work_start_time}–{detail.work_end_time}
+                                    </div>
+                                    {detail.late_start_reason ? (
+                                      <div className="mt-2 text-sm text-red-700 dark:text-red-300">
+                                        Причина позднего начала: {detail.late_start_reason}
+                                      </div>
+                                    ) : null}
+                                    {detail.early_end_reason ? (
+                                      <div className="mt-2 text-sm text-red-700 dark:text-red-300">
+                                        Причина раннего окончания: {detail.early_end_reason}
+                                      </div>
+                                    ) : null}
+                                  </div>
+
+                                  {staffViolationsByReport[item.id]?.length ? (
+                                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-4 dark:border-amber-500/30 dark:bg-amber-500/10">
+                                      <div className="mb-3 text-xs uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                                        Ответы на нарушения
+                                      </div>
+                                      <div className="space-y-3">
+                                        {staffViolationsByReport[item.id].map((violation) => (
+                                          <div key={violation.id} className="rounded-lg bg-white p-3 text-sm dark:bg-gray-900">
+                                            <div className="font-medium text-gray-800 dark:text-white/90">Выдал(а): {violation.created_by_name}</div>
+                                            <div className="mt-1 text-xs text-gray-500">{new Date(violation.created_at).toLocaleString("ru-RU")}</div>
+                                            <div className="mt-2 text-gray-700 dark:text-gray-300">{violation.comment}</div>
+                                            {violation.comments.map((comment) => (
+                                              <div key={comment.id} className="mt-2 rounded bg-gray-50 px-3 py-2 dark:bg-gray-800">
+                                                <div className="text-xs text-gray-500">{comment.user_name} · {new Date(comment.created_at).toLocaleString("ru-RU")}</div>
+                                                <div className="mt-1">{comment.comment}</div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ) : null}
 
                                   <div className="pt-2 border-t border-gray-200 dark:border-gray-800">
                                     <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Печать</div>
-                                    <div className="relative inline-block">
-                                      <button
-                                        className="dropdown-toggle inline-flex items-center gap-2 rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:bg-white/[0.06]"
-                                        onClick={() => setPrintDropdownReportId((prev) => (prev === item.id ? null : item.id))}
-                                      >
-                                        Выбрать форму
-                                        <ChevronDownIcon className="w-4 h-4" />
-                                      </button>
-                                      <Dropdown
-                                        isOpen={printDropdownReportId === item.id}
-                                        onClose={() => setPrintDropdownReportId(null)}
-                                        className="left-0 right-auto w-72 p-2"
-                                      >
-                                        {printFormsLoading ? (
-                                          <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Загрузка...</div>
-                                        ) : printFormsError ? (
-                                          <div className="px-4 py-2 text-sm text-red-600">Ошибка: {printFormsError}</div>
-                                        ) : !printForms.length ? (
-                                          <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Форм нет.</div>
-                                        ) : (
-                                          <div className="max-h-96 overflow-auto">
-                                            {Object.entries(
-                                              printForms.reduce<Record<string, PrintFormListItem[]>>((acc, f) => {
-                                                const k = String(f.category_name || "").trim() || "Без категории";
-                                                (acc[k] ||= []).push(f);
-                                                return acc;
-                                              }, {})
-                                            )
-                                              .sort(([a], [b]) => a.localeCompare(b))
-                                              .map(([catName, forms]) => (
-                                                <div key={catName} className="mb-2">
-                                                  <div className="px-4 py-1 text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                                                    {catName}
-                                                  </div>
-                                                  {forms.map((f) => (
-                                                    <DropdownItem
-                                                      key={f.id}
-                                                      onClick={() => void onPrintWithForm(item, f.id)}
-                                                      className="flex w-full rounded-lg text-left font-normal text-gray-600 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-300 dark:hover:bg-white/5 dark:hover:text-gray-100"
-                                                      onItemClick={() => setPrintDropdownReportId(null)}
-                                                    >
-                                                      {f.title}
-                                                    </DropdownItem>
-                                                  ))}
-                                                </div>
-                                              ))}
+                                    {printBindingsError ? (
+                                      <div className="text-sm text-red-600">Ошибка: {printBindingsError}</div>
+                                    ) : (
+                                      <div className="flex flex-wrap gap-2">
+                                        {printBindings
+                                          .filter((b) => b.scenario_key.startsWith("orders.report.list.") && b.form_id)
+                                          .map((b) => (
+                                            <button
+                                              key={b.scenario_key}
+                                              className="inline-flex items-center gap-2 rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:bg-white/[0.06]"
+                                              onClick={() => void onPrintWithForm(item, b.form_id as string)}
+                                            >
+                                              {b.form_title}
+                                            </button>
+                                          ))}
+                                        {!printBindings.some((b) => b.scenario_key.startsWith("orders.report.list.") && b.form_id) && (
+                                          <div className="text-sm text-gray-500 dark:text-gray-400">
+                                            Формы не назначены. Настройте в «Печать» → список форм.
                                           </div>
                                         )}
-                                      </Dropdown>
-                                    </div>
+                                      </div>
+                                    )}
                                   </div>
 
                                   <div className="space-y-3">
@@ -1464,6 +1608,15 @@ export default function OrdersReportListPage() {
                                         Старые заказы, по которым оплата была внесена в день отчёта.
                                       </div>
                                       {renderLinesTable(oldLines)}
+                                    </div>
+                                  ) : null}
+
+                                  {unpaidLines.length ? (
+                                    <div className="space-y-3">
+                                      <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300">
+                                        Заказы оформлены, но без оплаты.
+                                      </div>
+                                      {renderLinesTable(unpaidLines, undefined, true)}
                                     </div>
                                   ) : null}
 
@@ -1498,7 +1651,7 @@ export default function OrdersReportListPage() {
                                               : "border-gray-300 text-gray-700 hover:bg-red-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-red-500/10"
                                           }`}
                                         >
-                                          Проблема
+                                          Внимание
                                         </button>
                                         {isAdmin ? (
                                           <button
@@ -1585,7 +1738,7 @@ export default function OrdersReportListPage() {
                                             onClick={() => void onClearProblem(item.id)}
                                             className="rounded-lg border border-blue-300 bg-blue-100 px-3 py-1.5 text-sm text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
                                           >
-                                            Снять проблему
+                                            Закрыть вопрос
                                           </button>
                                           <button
                                             type="button"
@@ -1600,13 +1753,13 @@ export default function OrdersReportListPage() {
                                       {issueDraftOpenByReport[item.id] ? (
                                         <div className="flex justify-end">
                                           <div className="w-[280px] rounded-lg border border-red-200 bg-white/80 p-3 dark:border-red-500/20 dark:bg-white/[0.03]">
-                                            <div className="mb-2 text-sm font-medium text-gray-800 dark:text-white/90">Описание проблемы</div>
+                                            <div className="mb-2 text-sm font-medium text-gray-800 dark:text-white/90">Комментарий</div>
                                             <textarea
                                               value={issueDraftTextByReport[item.id] || ""}
                                               onChange={(event) =>
                                                 setIssueDraftTextByReport((prev) => ({ ...prev, [item.id]: event.target.value }))
                                               }
-                                              placeholder="Опишите проблему"
+                                              placeholder="Опишите, что случилось"
                                               rows={3}
                                               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-800 outline-none focus:border-brand-500 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"
                                             />
@@ -1746,6 +1899,7 @@ export default function OrdersReportListPage() {
                               ) : (
                                 <div className="text-sm text-gray-500 dark:text-gray-400">Нет данных.</div>
                               )}
+                              <div className="mt-6 h-2 w-full rounded-full bg-brand-500 shadow-sm dark:bg-brand-400" />
                             </td>
                           </tr>
                         ) : null}

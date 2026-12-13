@@ -45,7 +45,7 @@ export default function CommunicationsNewsPage() {
 
   const authHeaders = () => {
     const token = (window as any).__hubcrmAccessToken || "";
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadData = async () => {

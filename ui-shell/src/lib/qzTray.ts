@@ -11,7 +11,7 @@ const QZ_SCRIPT_URL = "https://cdn.jsdelivr.net/npm/qz-tray@2.2.4/qz-tray.js";
 
 function authHeaders(): Record<string, string> {
   const token = window.__hubcrmAccessToken || "";
-  return token ? { authorization: `Bearer ${token}` } : {};
+  return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
 }
 
 async function loadQzScript(): Promise<any> {

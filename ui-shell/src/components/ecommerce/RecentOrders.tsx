@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import { getGatewayBaseUrl } from "@/lib/gateway";
 import {
   Table,
@@ -28,6 +27,7 @@ type ProblemOrderReminder = {
   order_number: number | null;
   serial_model?: string;
   created_by_uuid?: string | null;
+  created_by_name?: string;
   problem_since?: string;
   days_overdue?: number;
 };
@@ -71,7 +71,6 @@ function formatProblemAgeDays(value: string | null | undefined): string {
 
 export default function RecentOrders() {
   const base = useMemo(() => getGatewayBaseUrl(), []);
-  const router = useRouter();
   const [items, setItems] = useState<ProblemItem[]>([]);
   const [creatorByItemId, setCreatorByItemId] = useState<Record<string, CreatorInfo | null>>({});
   const [loading, setLoading] = useState(true);
@@ -85,10 +84,10 @@ export default function RecentOrders() {
       setError(null);
       try {
         const token = (window as any).__hubcrmAccessToken || "";
-        const headers = token ? { authorization: `Bearer ${token}` } : {};
+        const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
         const [problemResp, reportResp] = await Promise.all([
-          fetch(`${base}/orders/orders/problem-reminders?limit=1000`, { cache: "no-store", headers }),
-          fetch(`${base}/orders/report/problem-reminders?limit=1000`, { cache: "no-store", headers }),
+          fetch(`${base}/orders/orders/problem-reminders?limit=100`, { cache: "no-store", headers }),
+          fetch(`${base}/orders/report/problem-reminders?limit=100`, { cache: "no-store", headers }),
         ]);
         if (!problemResp.ok) {
           const body = await problemResp.text().catch(() => "");
@@ -113,6 +112,7 @@ export default function RecentOrders() {
           number: order.order_number,
           serial_model: order.serial_model,
           created_by_uuid: order.created_by_uuid,
+          created_by_name: order.created_by_name,
           problem_since: order.problem_since,
           days_overdue: order.days_overdue,
           priority: 1,
@@ -134,23 +134,8 @@ export default function RecentOrders() {
             return new Date(b.problem_since || 0).getTime() - new Date(a.problem_since || 0).getTime();
           });
 
-        const creatorEntries = await Promise.all(
-          nextItems.map(async (item) => {
-            if (item.kind === "report") {
-              return [item.id, { full_name: item.created_by_name || "", user_uuid: item.created_by_uuid || "" }] as const;
-            }
-            try {
-              const resp = await fetch(`${base}/orders/orders/${encodeURIComponent(item.id)}/creator`, {
-                cache: "no-store",
-                headers,
-              });
-              if (!resp.ok) return [item.id, null] as const;
-              const creator = (await resp.json()) as CreatorInfo;
-              return [item.id, creator] as const;
-            } catch {
-              return [item.id, null] as const;
-            }
-          })
+        const creatorEntries = nextItems.map(
+          (item) => [item.id, { full_name: item.created_by_name || "", user_uuid: item.created_by_uuid || "" }] as const
         );
 
         if (!cancelled) {
@@ -159,7 +144,7 @@ export default function RecentOrders() {
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Не удалось загрузить проблемы");
+          setError(err instanceof Error ? err.message : "Не удалось загрузить отметки");
         }
       } finally {
         if (!cancelled) {
@@ -181,19 +166,20 @@ export default function RecentOrders() {
       params.set("open_order_id", item.id);
       return `/modules/orders/list?${params.toString()}`;
     }
+    params.set("report_ids", item.id);
     params.set("open_report_id", item.id);
     return `/modules/orders/report/list?${params.toString()}`;
   };
 
   const openProblem = (item: ProblemItem) => {
-    router.push(getProblemHref(item));
+    window.open(getProblemHref(item), "_blank", "noopener,noreferrer");
   };
 
   return (
     <div className="overflow-hidden rounded-2xl border border-gray-200 bg-white px-4 pb-3 pt-4 dark:border-gray-800 dark:bg-white/[0.03] sm:px-6">
       <div className="mb-4">
         <h3 className="text-lg font-semibold text-gray-800 dark:text-white/90">
-          Проблемы
+          Внимание
         </h3>
       </div>
       <div className="max-w-full overflow-x-auto">
@@ -215,7 +201,7 @@ export default function RecentOrders() {
                   Мастер
                 </TableCell>
                 <TableCell isHeader className="py-3 font-medium text-gray-500 text-start text-theme-xs dark:text-gray-400">
-                  Дата проблемы
+                  Дата отметки
                 </TableCell>
                 <TableCell isHeader className="py-3 font-medium text-gray-500 text-start text-theme-xs dark:text-gray-400">
                   Возраст
@@ -260,12 +246,12 @@ export default function RecentOrders() {
               ) : (
                 <TableRow>
                   <TableCell className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
-                    Проблем нет
+                    Всё в порядке
                   </TableCell>
-                  <TableCell className="py-6" />
-                  <TableCell className="py-6" />
-                  <TableCell className="py-6" />
-                  <TableCell className="py-6" />
+                  <TableCell className="py-6">&nbsp;</TableCell>
+                  <TableCell className="py-6">&nbsp;</TableCell>
+                  <TableCell className="py-6">&nbsp;</TableCell>
+                  <TableCell className="py-6">&nbsp;</TableCell>
                 </TableRow>
               )}
             </TableBody>

@@ -10,6 +10,7 @@ import {
   AdminUserForm,
   AdminUserRole,
   EMPTY_ADMIN_USER_FORM,
+  SALARY_PERCENT_OPTIONS,
   adminUsersFetch,
   canManageUsers,
   cloneForm,
@@ -48,6 +49,8 @@ export default function UsersAddPage() {
   const [form, setForm] = useState<AdminUserForm>(cloneForm(EMPTY_ADMIN_USER_FORM));
   const [sendEmail, setSendEmail] = useState(false);
   const [roles, setRoles] = useState<AdminUserRole[]>([]);
+  const [modules, setModules] = useState<{ name: string; label: string }[]>([]);
+  const [selectedModules, setSelectedModules] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [canManage, setCanManage] = useState(false);
   const [accessReady, setAccessReady] = useState(false);
@@ -61,9 +64,20 @@ export default function UsersAddPage() {
         setCanManage(allowed);
         setAccessReady(true);
         if (!allowed) return;
-        const resp = await adminUsersFetch("/users/roles", { cache: "no-store" });
-        if (!resp.ok) throw new Error(await readError(resp, "Не удалось загрузить роли"));
-        setRoles((await resp.json()) as AdminUserRole[]);
+        const [rolesResp, metaResp] = await Promise.all([
+          adminUsersFetch("/users/roles", { cache: "no-store" }),
+          adminUsersFetch("/plugins/_meta?enabled_only=true", { cache: "no-store" }),
+        ]);
+        if (!rolesResp.ok) throw new Error(await readError(rolesResp, "Не удалось загрузить роли"));
+        if (!metaResp.ok) throw new Error(await readError(metaResp, "Не удалось загрузить модули"));
+        setRoles((await rolesResp.json()) as AdminUserRole[]);
+        const pluginRows = (await metaResp.json()) as { name: string }[];
+        const moduleItems = [
+          ...pluginRows.map((item) => ({ name: item.name, label: item.name })),
+          { name: "users.manage", label: "Пользователи (users.manage)" },
+        ];
+        setModules(moduleItems);
+        setSelectedModules(pluginRows.map((item) => item.name));
       } catch (e: any) {
         setAccessReady(true);
         setError(e?.message || "Не удалось загрузить роли");
@@ -71,7 +85,7 @@ export default function UsersAddPage() {
     })();
   }, []);
 
-  const updateField = (name: keyof AdminUserForm, value: string | boolean | string[]) => {
+  const updateField = (name: keyof AdminUserForm, value: string | number | boolean | string[]) => {
     setForm((prev) => ({ ...prev, [name]: value }));
   };
 
@@ -83,6 +97,8 @@ export default function UsersAddPage() {
       const payload: AdminUserCreateRequest = {
         ...form,
         sendEmail,
+        moduleNames: selectedModules,
+        accessRole: "viewer",
       };
       const resp = await adminUsersFetch("/users", {
         method: "POST",
@@ -148,14 +164,56 @@ export default function UsersAddPage() {
             <Label>Должность</Label>
             <Input value={form.position} onChange={(e) => updateField("position", e.target.value)} placeholder="Менеджер по продажам" />
           </div>
-        </div>
+          <div>
+            <Label htmlFor="min-salary">Минимальная зарплата</Label>
+            <Input
+              id="min-salary"
+              type="number"
+              min="0"
+              step={1}
+              value={form.minSalary}
+              onChange={(e) => updateField("minSalary", e.target.value)}
+              placeholder="1200"
+            />
+          </div>
+          <div>
+            <Label htmlFor="salary-percent">Процент зарплаты</Label>
+            <select
+              id="salary-percent"
+              value={form.salaryPercent}
+              onChange={(e) => updateField("salaryPercent", Number(e.target.value))}
+              className="h-11 w-full rounded-lg border border-gray-300 bg-transparent px-4 py-2.5 text-sm text-gray-800 shadow-theme-xs focus:border-brand-300 focus:outline-hidden focus:ring-3 focus:ring-brand-500/10 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"
+            >
+              {SALARY_PERCENT_OPTIONS.map((percent) => (
+                <option key={percent} value={percent}>
+                  {percent}%
+                </option>
+              ))}
+            </select>
+            </div>
+            </div>
 
-        <div className="mt-4">
+            <div className="mt-4">
           <Checkbox checked={form.enabled} onChange={(checked) => updateField("enabled", checked)} label="Активный пользователь" />
         </div>
 
         <div className="mt-3">
           <Checkbox checked={sendEmail} onChange={setSendEmail} label="Отправить регистрационные данные на email" />
+        </div>
+
+        <div className="mt-6">
+          <div className="mb-3 text-sm font-medium text-gray-700 dark:text-gray-300">Доступ к модулям</div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {modules.map((mod) => (
+              <div key={mod.name} className="rounded-lg border border-gray-100 px-3 py-3 dark:border-gray-800">
+                <Checkbox
+                  checked={selectedModules.includes(mod.name)}
+                  onChange={() => setSelectedModules((prev) => toggleRole(prev, mod.name))}
+                  label={mod.label}
+                />
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="mt-6">

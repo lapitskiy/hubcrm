@@ -99,7 +99,7 @@ export default function OrdersSupplyCreatePage() {
         // Keep empty token and show the API error in UI.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   }, []);
 
   const stopCameraStream = useCallback(() => {

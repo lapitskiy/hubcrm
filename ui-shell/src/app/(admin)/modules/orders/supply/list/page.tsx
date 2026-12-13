@@ -145,7 +145,7 @@ export default function OrdersSupplyListPage() {
         // Keep empty token; error will be shown from API.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   }, []);
 
   const load = useCallback(async () => {

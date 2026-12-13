@@ -1,7 +1,5 @@
 "use client";
 
-import Button from "@/components/ui/button/Button";
-import { Modal } from "@/components/ui/modal";
 import { getGatewayBaseUrl } from "@/lib/gateway";
 import { KC_TOKENS_STORAGE_KEY, clearPersistedKeycloakTokens, getKeycloak } from "@/lib/keycloak";
 import { useRouter } from "next/navigation";
@@ -15,16 +13,6 @@ type PersistedTokens = {
   token?: string;
   refreshToken?: string;
   idToken?: string;
-};
-
-type StaffBranch = {
-  id: string;
-  name: string;
-  address: string;
-};
-
-type AttendanceStatusPayload = {
-  is_checked_in: boolean;
 };
 
 type TenantContext = {
@@ -116,12 +104,6 @@ export default function KeycloakGate({ children }: Props) {
   const router = useRouter();
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [attendanceCheckedIn, setAttendanceCheckedIn] = useState<boolean | null>(null);
-  const [attendanceLoading, setAttendanceLoading] = useState(true);
-  const [attendanceBusy, setAttendanceBusy] = useState(false);
-  const [attendanceError, setAttendanceError] = useState<string | null>(null);
-  const [attendanceBranches, setAttendanceBranches] = useState<StaffBranch[]>([]);
-  const [selectedBranchId, setSelectedBranchId] = useState("");
 
   useEffect(() => {
     let disposed = false;
@@ -244,40 +226,6 @@ export default function KeycloakGate({ children }: Props) {
           }
         };
 
-        const loadAttendanceGuard = async () => {
-          setAttendanceLoading(true);
-          setAttendanceError(null);
-          try {
-            const token = kc.token || (window as any).__hubcrmAccessToken || "";
-            const headers = token ? { authorization: `Bearer ${token}` } : {};
-            const [branchesResp, statusResp] = await Promise.all([
-              fetch(`${base}/staff/staff/branches`, { cache: "no-store", headers }),
-              fetch(`${base}/staff/staff/attendance/me/status`, { cache: "no-store", headers }),
-            ]);
-            if (!branchesResp.ok) {
-              const body = await branchesResp.text().catch(() => "");
-              throw new Error(`staff branches failed: ${branchesResp.status} ${body}`);
-            }
-            if (!statusResp.ok) {
-              const body = await statusResp.text().catch(() => "");
-              throw new Error(`staff status failed: ${statusResp.status} ${body}`);
-            }
-            const branches = (await branchesResp.json()) as StaffBranch[];
-            const status = (await statusResp.json()) as AttendanceStatusPayload;
-            if (disposed) return;
-            setAttendanceBranches(branches || []);
-            setAttendanceCheckedIn(Boolean(status?.is_checked_in));
-          } catch (e: any) {
-            if (disposed) return;
-            setAttendanceCheckedIn(false);
-            setAttendanceError(e?.message || "Failed to load attendance status");
-          } finally {
-            if (!disposed) {
-              setAttendanceLoading(false);
-            }
-          }
-        };
-
         handleOnline = () => {
           void tryRefreshToken(true);
         };
@@ -289,7 +237,6 @@ export default function KeycloakGate({ children }: Props) {
           void tryRefreshToken();
         }, REFRESH_INTERVAL_MS);
         window.addEventListener("online", handleOnline);
-        await loadAttendanceGuard();
 
         if (disposed) return;
         setReady(true);
@@ -310,35 +257,12 @@ export default function KeycloakGate({ children }: Props) {
     };
   }, [router]);
 
-  const onAttendanceModalClose = () => {};
-
-  const onCheckIn = async () => {
-    const token = (window as any).__hubcrmAccessToken || "";
-    const headers = token ? { authorization: `Bearer ${token}` } : {};
-    setAttendanceBusy(true);
-    setAttendanceError(null);
-    try {
-      const resp = await fetch(`${getGatewayBaseUrl()}/staff/staff/attendance/check-in`, {
-        method: "POST",
-        headers: { "content-type": "application/json", ...headers },
-        body: JSON.stringify({ branch_id: selectedBranchId || null }),
-      });
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => "");
-        throw new Error(`check-in failed: ${resp.status} ${body}`);
-      }
-      setAttendanceCheckedIn(true);
-    } catch (e: any) {
-      setAttendanceError(e?.message || "Не удалось отметить начало работы");
-    } finally {
-      setAttendanceBusy(false);
-    }
-  };
-
   if (error) {
     return (
-      <div className="p-6">
-        <div className="text-red-600 font-medium">Auth error</div>
+      <div className="p-6" translate="no">
+        <div className="text-red-600 font-medium notranslate" suppressHydrationWarning>
+          Auth error
+        </div>
         <div className="text-sm text-gray-600 mt-2">{error}</div>
       </div>
     );
@@ -346,60 +270,15 @@ export default function KeycloakGate({ children }: Props) {
 
   if (!ready) {
     return (
-      <div className="p-6">
-        <div className="text-sm text-gray-600">Signing you in...</div>
+      <div className="p-6" translate="no">
+        <div className="text-sm text-gray-600 notranslate" suppressHydrationWarning>
+          Signing you in...
+        </div>
       </div>
     );
   }
 
-  return (
-    <>
-      {children}
-      <Modal
-        isOpen={ready && !attendanceLoading && attendanceCheckedIn === false}
-        onClose={onAttendanceModalClose}
-        showCloseButton={false}
-        className="mx-4 max-w-[560px]"
-      >
-        <div className="rounded-3xl bg-white p-6 dark:bg-gray-900 sm:p-8">
-          <div className="mb-2 text-xl font-semibold text-gray-800 dark:text-white/90">
-            Начало рабочего дня
-          </div>
-          <div className="mb-5 text-sm text-gray-600 dark:text-gray-300">
-            Доступ к CRM откроется после отметки о начале работы.
-          </div>
-
-          {attendanceError ? (
-            <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
-              {attendanceError}
-            </div>
-          ) : null}
-
-          <div className="mb-5">
-            <label className="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
-              Точка
-            </label>
-            <select
-              className="w-full rounded-lg border border-gray-300 bg-transparent px-3 py-2 text-sm dark:border-gray-700"
-              value={selectedBranchId}
-              onChange={(e) => setSelectedBranchId(e.target.value)}
-            >
-              <option value="">Без точки</option>
-              {attendanceBranches.map((branch) => (
-                <option key={branch.id} value={branch.id}>
-                  {branch.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <Button size="sm" disabled={attendanceBusy} onClick={onCheckIn} className="w-full">
-            {attendanceBusy ? "Сохраняю..." : "Начал работать"}
-          </Button>
-        </div>
-      </Modal>
-    </>
-  );
+  return children;
 }
 
 

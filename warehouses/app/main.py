@@ -502,15 +502,15 @@ def delete_warehouse(warehouse_id: uuid.UUID, request: FastAPIRequest) -> None:
 
 
 @app.get("/warehouses/access/users/search", response_model=list[UserLiteOut])
-def search_users(q: str, request: FastAPIRequest) -> list[UserLiteOut]:
+def search_users(request: FastAPIRequest, q: str = "", limit: int = 20) -> list[UserLiteOut]:
     require_access_admin(request)
     term = q.strip()
-    if len(term) < 2:
-        return []
+    max_rows = max(1, min(limit, 500))
 
     token = keycloak_admin_token()
+    query = urlencode({"search": term, "max": max_rows} if term else {"max": max_rows})
     req = Request(
-        f"{KEYCLOAK_INTERNAL_URL}/admin/realms/{KEYCLOAK_REALM}/users?search={term}&max=20",
+        f"{KEYCLOAK_INTERNAL_URL}/admin/realms/{KEYCLOAK_REALM}/users?{query}",
         headers={"authorization": f"Bearer {token}"},
         method="GET",
     )

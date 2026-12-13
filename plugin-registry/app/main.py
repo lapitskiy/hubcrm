@@ -273,7 +273,13 @@ def tenant_context(cur: psycopg.Cursor, user_uuid: str, requested_id: str = "") 
         FROM tenant_members tm
         JOIN tenants t ON t.id = tm.tenant_id
         WHERE tm.user_uuid = %s
-        ORDER BY tm.created_at ASC
+        ORDER BY
+          EXISTS (
+            SELECT 1 FROM module_access ma
+            WHERE ma.tenant_id = tm.tenant_id AND ma.user_uuid = tm.user_uuid
+          ) DESC,
+          (tm.role = 'member') DESC,
+          tm.created_at ASC
         """,
         (user_uuid,),
     )
@@ -607,11 +613,24 @@ def search_users(q: str, request: FastAPIRequest) -> list[UserLiteOut]:
     return out
 
 
+def require_users_or_access_admin(cur: psycopg.Cursor, request: FastAPIRequest) -> tuple[str, str]:
+    current_user_uuid = require_user_uuid(request)
+    tenant_id = tenant_context(cur, current_user_uuid, requested_tenant_id(request)).tenant_id
+    if is_access_admin(request):
+        return current_user_uuid, tenant_id
+    cur.execute(
+        "SELECT 1 FROM module_access WHERE tenant_id=%s AND module_name='users.manage' AND user_uuid=%s",
+        (tenant_id, current_user_uuid),
+    )
+    if cur.fetchone() is not None:
+        return current_user_uuid, tenant_id
+    raise HTTPException(status_code=403, detail="forbidden: admin or users.manage required")
+
+
 @app.get("/plugins/access/users/{user_uuid}", response_model=UserModuleAccessOut)
 def get_user_access(user_uuid: str, request: FastAPIRequest) -> UserModuleAccessOut:
-    current_user_uuid = require_access_admin(request)
     with db() as conn, conn.cursor() as cur:
-        tenant_id = tenant_context(cur, current_user_uuid, requested_tenant_id(request)).tenant_id
+        _, tenant_id = require_users_or_access_admin(cur, request)
         cur.execute(
             """
             SELECT module_name
@@ -642,18 +661,25 @@ def check_access(access_name: str, request: FastAPIRequest) -> dict[str, Any]:
 
 @app.put("/plugins/access/users/{user_uuid}", response_model=UserModuleAccessOut)
 def replace_user_access(user_uuid: str, body: UserModuleAccessReplaceIn, request: FastAPIRequest) -> UserModuleAccessOut:
-    current_user_uuid = require_access_admin(request)
     role = body.role.strip().lower()
     if not role:
         raise HTTPException(status_code=400, detail="role must not be empty")
     module_names = [str(name).strip() for name in body.module_names if str(name).strip()]
     module_names = list(dict.fromkeys(module_names))
     with db() as conn, conn.cursor() as cur:
-        tenant_id = tenant_context(cur, current_user_uuid, requested_tenant_id(request)).tenant_id
+        _, tenant_id = require_users_or_access_admin(cur, request)
         if module_names:
             existing_names = allowed_access_names(cur)
             if not set(module_names).issubset(existing_names):
                 raise HTTPException(status_code=400, detail="some module_names do not exist")
+        cur.execute(
+            """
+            INSERT INTO tenant_members (tenant_id, user_uuid, role)
+            VALUES (%s, %s, 'member')
+            ON CONFLICT (tenant_id, user_uuid) DO NOTHING
+            """,
+            (tenant_id, user_uuid),
+        )
         cur.execute("DELETE FROM module_access WHERE tenant_id=%s AND user_uuid=%s", (tenant_id, user_uuid))
         for module_name in module_names:
             cur.execute(

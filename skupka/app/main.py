@@ -2,13 +2,14 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime
+from datetime import date as dt_date, datetime
 from typing import Literal
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 
@@ -25,6 +26,9 @@ KEYCLOAK_INTERNAL_URL = os.getenv("KEYCLOAK_INTERNAL_URL", "http://keycloak:8080
 KEYCLOAK_REALM = os.getenv("KEYCLOAK_REALM", "hubcrm")
 KEYCLOAK_ADMIN_USER = os.getenv("KEYCLOAK_ADMIN", "admin")
 KEYCLOAK_ADMIN_PASSWORD = os.getenv("KEYCLOAK_ADMIN_PASSWORD", "admin")
+FINANCE_BASE_URL = os.getenv("FINANCE_BASE_URL", "http://finance:8000").rstrip("/")
+BUSINESS_TIMEZONE = "Europe/Moscow"
+REALIZED_STATUS = "Реализован"
 
 MANIFEST = {
     "name": "skupka",
@@ -174,6 +178,32 @@ def init_db() -> None:
             UPDATE buyback_deals
             SET realization_status = 'Не реализован'
             WHERE realization_status IS NULL OR BTRIM(realization_status) = '';
+            """
+        )
+        cur.execute(
+            """
+            ALTER TABLE buyback_deals
+            ADD COLUMN IF NOT EXISTS sale_amount NUMERIC(12, 2),
+            ADD COLUMN IF NOT EXISTS sold_at TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS sold_by_uuid TEXT;
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS buyback_deal_feed (
+              id UUID PRIMARY KEY,
+              deal_id UUID NOT NULL REFERENCES buyback_deals(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL DEFAULT 'comment',
+              comment TEXT NOT NULL,
+              created_by_uuid TEXT,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_buyback_deal_feed_deal_created_at
+            ON buyback_deal_feed(deal_id, created_at DESC);
             """
         )
         cur.execute(
@@ -391,6 +421,21 @@ def _fetch_keycloak_user(user_uuid: str) -> dict:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
+def _finance_buyback_realization_amount(deal_ids: list[uuid.UUID]) -> float:
+    if not deal_ids:
+        return 0.0
+    req = UrlRequest(f"{FINANCE_BASE_URL}/finance/buyback-lines?limit=5000", method="GET")
+    try:
+        with urlopen(req, timeout=10) as resp:
+            rows = json.loads(resp.read().decode("utf-8") or "[]")
+    except HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"finance rejected request: {exc.read().decode('utf-8', errors='replace')}") from exc
+    except URLError as exc:
+        raise HTTPException(status_code=503, detail=f"finance unavailable: {exc.reason}") from exc
+    wanted = {str(deal_id) for deal_id in deal_ids}
+    return sum(float(row.get("amount") or 0) for row in rows if str(row.get("deal_uuid") or "") in wanted)
+
+
 class BuybackSettingsOut(BaseModel):
     default_currency: str
     default_status: str
@@ -418,6 +463,25 @@ class BuybackDealCreateIn(BaseModel):
     warehouse_id: uuid.UUID | None = None
 
 
+class BuybackDealCommentIn(BaseModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
+class BuybackDealSoldIn(BaseModel):
+    sale_amount: float = Field(ge=0)
+    warehouse_id: uuid.UUID
+    payment_method: Literal["cashbox", "online_transfer"] = "cashbox"
+
+
+class BuybackDealFeedItemOut(BaseModel):
+    id: uuid.UUID
+    kind: str
+    comment: str
+    created_by_uuid: str | None = None
+    created_by_name: str = ""
+    created_at: datetime
+
+
 class BuybackDealOut(BaseModel):
     id: uuid.UUID
     deal_number: int | None = None
@@ -439,6 +503,8 @@ class BuybackDealOut(BaseModel):
     warehouse_id: uuid.UUID | None = None
     created_by_uuid: str
     created_at: datetime
+    sale_amount: float | None = None
+    sold_at: datetime | None = None
 
 
 class BuybackCategoryIn(BaseModel):
@@ -513,6 +579,7 @@ class BuybackDeviceConditionOut(BaseModel):
 
 
 class BuybackDeviceConditionReorderIn(BaseModel):
+    category_id: uuid.UUID
     ids: list[uuid.UUID] = Field(default_factory=list)
 
 
@@ -521,6 +588,15 @@ class DealCreatorOptionOut(BaseModel):
     username: str
     email: str
     full_name: str
+
+
+class BuybackSummaryOut(BaseModel):
+    date_from: str
+    date_to: str
+    deals_count: int = 0
+    total_offered_amount: float = 0
+    realized_count: int = 0
+    total_realization_amount: float = 0
 
 
 app = FastAPI(title="skupka", version="0.1.0")
@@ -627,7 +703,7 @@ def list_deals(request: Request, limit: int = 20) -> list[BuybackDealOut]:
               ), ARRAY[]::TEXT[]),
               d.title, d.client_name, d.client_phone, d.offered_amount, d.currency,
               d.status, d.realization_status, d.comment, COALESCE(d.contact_uuid, ''), d.warehouse_id,
-              d.created_by_uuid, d.created_at
+              d.created_by_uuid, d.created_at, d.sale_amount, d.sold_at
             FROM buyback_deals d
             LEFT JOIN buyback_categories c ON c.id = d.category_id
             LEFT JOIN buyback_purchase_objects po ON po.id = d.purchase_object_id
@@ -662,9 +738,157 @@ def list_deals(request: Request, limit: int = 20) -> list[BuybackDealOut]:
             warehouse_id=row[17],
             created_by_uuid=row[18],
             created_at=row[19],
+            sale_amount=float(row[20]) if row[20] is not None else None,
+            sold_at=row[21],
         )
         for row in rows
     ]
+
+
+def _user_display_name(user_uuid: str | None) -> str:
+    uid = str(user_uuid or "").strip()
+    if not uid:
+        return ""
+    try:
+        payload = _fetch_keycloak_user(uid)
+    except Exception:
+        return uid
+    first = str(payload.get("firstName") or "").strip()
+    last = str(payload.get("lastName") or "").strip()
+    return (f"{first} {last}").strip() or str(payload.get("username") or "").strip() or uid
+
+
+def _feed_item_from_row(row) -> BuybackDealFeedItemOut:
+    return BuybackDealFeedItemOut(
+        id=row[0],
+        kind=row[1],
+        comment=row[2],
+        created_by_uuid=row[3],
+        created_by_name=_user_display_name(row[3]),
+        created_at=row[4],
+    )
+
+
+def _finance_create_sale(payload: dict, user_uuid: str) -> None:
+    req = UrlRequest(
+        f"{FINANCE_BASE_URL}/finance/buyback-sales",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"content-type": "application/json", "x-user-uuid": user_uuid},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=10) as resp:
+            resp.read()
+    except HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"finance rejected request: {exc.read().decode('utf-8', errors='replace')}",
+        ) from exc
+    except URLError as exc:
+        raise HTTPException(status_code=503, detail=f"finance unavailable: {exc.reason}") from exc
+
+
+@app.get("/deals/{deal_id}/feed", response_model=list[BuybackDealFeedItemOut])
+@app.get("/skupka/deals/{deal_id}/feed", response_model=list[BuybackDealFeedItemOut])
+def list_deal_feed(deal_id: uuid.UUID, request: Request, limit: int = 200) -> list[BuybackDealFeedItemOut]:
+    require_user_uuid(request)
+    safe_limit = max(1, min(int(limit), 500))
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM buyback_deals WHERE id = %s", (deal_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="deal not found")
+        cur.execute(
+            """
+            SELECT id, kind, comment, created_by_uuid, created_at
+            FROM buyback_deal_feed
+            WHERE deal_id = %s
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (deal_id, safe_limit),
+        )
+        rows = cur.fetchall()
+    return [_feed_item_from_row(row) for row in rows]
+
+
+@app.post("/deals/{deal_id}/comments", response_model=BuybackDealFeedItemOut, status_code=201)
+@app.post("/skupka/deals/{deal_id}/comments", response_model=BuybackDealFeedItemOut, status_code=201)
+def create_deal_comment(deal_id: uuid.UUID, body: BuybackDealCommentIn, request: Request) -> BuybackDealFeedItemOut:
+    user_uuid = require_user_uuid(request)
+    comment = body.comment.strip()
+    if not comment:
+        raise HTTPException(status_code=400, detail="comment must not be empty")
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM buyback_deals WHERE id = %s", (deal_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="deal not found")
+        cur.execute(
+            """
+            INSERT INTO buyback_deal_feed (id, deal_id, kind, comment, created_by_uuid)
+            VALUES (%s, %s, 'comment', %s, %s)
+            RETURNING id, kind, comment, created_by_uuid, created_at
+            """,
+            (uuid.uuid4(), deal_id, comment, user_uuid),
+        )
+        row = cur.fetchone()
+    return _feed_item_from_row(row)
+
+
+@app.post("/deals/{deal_id}/sold", response_model=BuybackDealFeedItemOut)
+@app.post("/skupka/deals/{deal_id}/sold", response_model=BuybackDealFeedItemOut)
+def mark_deal_sold(deal_id: uuid.UUID, body: BuybackDealSoldIn, request: Request) -> BuybackDealFeedItemOut:
+    user_uuid = require_user_uuid(request)
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE buyback_deals
+            SET realization_status = %s, sale_amount = %s, sold_at = NOW(), sold_by_uuid = %s
+            WHERE id = %s AND realization_status <> %s
+            RETURNING deal_number, title, offered_amount, currency
+            """,
+            (REALIZED_STATUS, body.sale_amount, user_uuid, deal_id, REALIZED_STATUS),
+        )
+        deal_row = cur.fetchone()
+        if not deal_row:
+            cur.execute("SELECT 1 FROM buyback_deals WHERE id = %s", (deal_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="deal not found")
+            raise HTTPException(status_code=409, detail="deal is already sold")
+        try:
+            _finance_create_sale(
+                {
+                    "deal_uuid": str(deal_id),
+                    "deal_number": deal_row[0],
+                    "deal_title": deal_row[1],
+                    "sale_amount": body.sale_amount,
+                    "cost_amount": float(deal_row[2] or 0),
+                    "currency": deal_row[3],
+                    "payment_method": body.payment_method,
+                    "warehouse_id": str(body.warehouse_id),
+                },
+                user_uuid,
+            )
+        except Exception:
+            cur.execute(
+                """
+                UPDATE buyback_deals
+                SET realization_status = 'Не реализован', sale_amount = NULL, sold_at = NULL, sold_by_uuid = NULL
+                WHERE id = %s
+                """,
+                (deal_id,),
+            )
+            raise
+        text = f"Продано за {body.sale_amount:.2f} {deal_row[3]} (закупка {float(deal_row[2] or 0):.2f})"
+        cur.execute(
+            """
+            INSERT INTO buyback_deal_feed (id, deal_id, kind, comment, created_by_uuid)
+            VALUES (%s, %s, 'sold', %s, %s)
+            RETURNING id, kind, comment, created_by_uuid, created_at
+            """,
+            (uuid.uuid4(), deal_id, text, user_uuid),
+        )
+        row = cur.fetchone()
+    return _feed_item_from_row(row)
 
 
 @app.get("/deals/creators/options", response_model=list[DealCreatorOptionOut])
@@ -717,6 +941,61 @@ def list_deal_creator_options(request: Request, q: str | None = None) -> list[De
     finally:
         if conn is not None:
             conn.close()
+
+
+@app.get("/summary", response_model=BuybackSummaryOut)
+@app.get("/skupka/summary", response_model=BuybackSummaryOut)
+def get_buyback_summary(
+    request: Request,
+    date_from: str = Query(...),
+    date_to: str = Query(...),
+    warehouse_id: uuid.UUID | None = Query(default=None),
+    created_by_uuid: str | None = Query(default=None),
+) -> BuybackSummaryOut:
+    require_admin(request)
+    date_from_s = str(date_from).strip()
+    date_to_s = str(date_to).strip()
+    try:
+        dt_date.fromisoformat(date_from_s)
+        dt_date.fromisoformat(date_to_s)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD") from exc
+    if date_to_s < date_from_s:
+        raise HTTPException(status_code=400, detail="date_to must not be before date_from")
+
+    where_parts = [
+        "created_at >= (%s::date::timestamp AT TIME ZONE %s)",
+        "created_at < ((%s::date::timestamp + INTERVAL '1 day') AT TIME ZONE %s)",
+    ]
+    params: list = [date_from_s, BUSINESS_TIMEZONE, date_to_s, BUSINESS_TIMEZONE]
+    if warehouse_id:
+        where_parts.append("warehouse_id = %s")
+        params.append(warehouse_id)
+    if created_by_uuid and str(created_by_uuid).strip():
+        where_parts.append("created_by_uuid = %s")
+        params.append(str(created_by_uuid).strip())
+    where_sql = "WHERE " + " AND ".join(where_parts)
+
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT id, offered_amount, realization_status FROM buyback_deals {where_sql}",
+            tuple(params),
+        )
+        rows = cur.fetchall()
+
+    deals_count = len(rows)
+    total_offered_amount = sum(float(row[1] or 0) for row in rows)
+    realized_ids = [row[0] for row in rows if str(row[2] or "").strip() == REALIZED_STATUS]
+    total_realization_amount = _finance_buyback_realization_amount(realized_ids)
+
+    return BuybackSummaryOut(
+        date_from=date_from_s,
+        date_to=date_to_s,
+        deals_count=deals_count,
+        total_offered_amount=total_offered_amount,
+        realized_count=len(realized_ids),
+        total_realization_amount=total_realization_amount,
+    )
 
 
 @app.post("/deals", response_model=BuybackDealOut, status_code=201)
@@ -1297,9 +1576,12 @@ def reorder_buyback_device_conditions(body: BuybackDeviceConditionReorderIn, req
     require_admin(request)
     ids_in_order = list(dict.fromkeys(body.ids))
     with db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT id FROM buyback_device_conditions")
+        cur.execute("SELECT id FROM buyback_device_conditions WHERE category_id=%s", (body.category_id,))
         existing_ids = {row[0] for row in cur.fetchall()}
         if existing_ids != set(ids_in_order):
             raise HTTPException(status_code=400, detail="ids must match existing device conditions")
         for index, condition_id in enumerate(ids_in_order, start=1):
-            cur.execute("UPDATE buyback_device_conditions SET sort_order=%s WHERE id=%s", (index, condition_id))
+            cur.execute(
+                "UPDATE buyback_device_conditions SET sort_order=%s WHERE id=%s AND category_id=%s",
+                (index, condition_id, body.category_id),
+            )

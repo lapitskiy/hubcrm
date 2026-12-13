@@ -11,6 +11,7 @@ import React, { useEffect, useMemo, useState } from "react";
 type ServiceCategory = {
   id: string;
   name: string;
+  requires_jewelry_metrics: boolean;
   created_at: string;
 };
 
@@ -53,11 +54,13 @@ function isSuperadminToken(token: string): boolean {
 export default function OrdersSettingsServiceCategoryPage() {
   const base = useMemo(() => getGatewayBaseUrl(), []);
   const [name, setName] = useState("");
+  const [requiresJewelryMetrics, setRequiresJewelryMetrics] = useState(false);
   const [items, setItems] = useState<ServiceCategory[]>([]);
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
+  const [editingRequiresJewelryMetrics, setEditingRequiresJewelryMetrics] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSuperadmin, setIsSuperadmin] = useState(false);
   const [accessQuery, setAccessQuery] = useState("");
@@ -85,7 +88,7 @@ export default function OrdersSettingsServiceCategoryPage() {
         // Keep token empty; backend will return 401 with explicit detail.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const withAuth = async (init: RequestInit = {}, forceRefresh = false): Promise<RequestInit> => {
@@ -239,13 +242,14 @@ export default function OrdersSettingsServiceCategoryPage() {
       const resp = await authedFetch(`${base}/orders/settings/service-categories`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name, requires_jewelry_metrics: requiresJewelryMetrics }),
       });
       if (!resp.ok) {
         const body = await resp.text().catch(() => "");
         throw new Error(`create failed: ${resp.status} ${body}`);
       }
       setName("");
+      setRequiresJewelryMetrics(false);
       await load();
     } catch (e: any) {
       setError(e?.message || "failed to create category");
@@ -257,11 +261,13 @@ export default function OrdersSettingsServiceCategoryPage() {
   const onStartEdit = (item: ServiceCategory) => {
     setEditingId(item.id);
     setEditingName(item.name);
+    setEditingRequiresJewelryMetrics(item.requires_jewelry_metrics);
   };
 
   const onCancelEdit = () => {
     setEditingId(null);
     setEditingName("");
+    setEditingRequiresJewelryMetrics(false);
   };
 
   const onSaveEdit = async () => {
@@ -272,7 +278,7 @@ export default function OrdersSettingsServiceCategoryPage() {
       const resp = await authedFetch(`${base}/orders/settings/service-categories/${editingId}`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: editingName }),
+        body: JSON.stringify({ name: editingName, requires_jewelry_metrics: editingRequiresJewelryMetrics }),
       });
       if (!resp.ok) {
         const body = await resp.text().catch(() => "");
@@ -316,6 +322,14 @@ export default function OrdersSettingsServiceCategoryPage() {
             <Label>Название</Label>
             <Input value={name} onChange={(e: any) => setName(e.target.value)} placeholder="Например: Диагностика" />
           </div>
+          <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input
+              type="checkbox"
+              checked={requiresJewelryMetrics}
+              onChange={(e) => setRequiresJewelryMetrics(e.target.checked)}
+            />
+            Требует поля «Вес» и «Угар» при создании заказа
+          </label>
           <Button size="sm" disabled={busy} onClick={onCreate}>
             Добавить
           </Button>
@@ -335,9 +349,24 @@ export default function OrdersSettingsServiceCategoryPage() {
                 className="flex items-center gap-3 justify-between rounded-lg border border-gray-100 dark:border-gray-800 px-3 py-2"
               >
                 {editingId === item.id ? (
-                  <Input value={editingName} onChange={(e: any) => setEditingName(e.target.value)} />
+                  <div className="flex flex-col gap-2">
+                    <Input value={editingName} onChange={(e: any) => setEditingName(e.target.value)} />
+                    <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                      <input
+                        type="checkbox"
+                        checked={editingRequiresJewelryMetrics}
+                        onChange={(e) => setEditingRequiresJewelryMetrics(e.target.checked)}
+                      />
+                      Вес/Угар
+                    </label>
+                  </div>
                 ) : (
-                  <span className="text-sm text-gray-800 dark:text-white/90">{item.name}</span>
+                  <span className="text-sm text-gray-800 dark:text-white/90">
+                    {item.name}
+                    {item.requires_jewelry_metrics ? (
+                      <span className="ml-2 text-xs text-gray-400">(Вес/Угар)</span>
+                    ) : null}
+                  </span>
                 )}
                 <div className="flex items-center gap-2">
                   {editingId === item.id ? (

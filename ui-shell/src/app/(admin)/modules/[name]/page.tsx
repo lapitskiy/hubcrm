@@ -1,7 +1,8 @@
 import ModuleDetails from "@/components/modules/ModuleDetails";
 import React from "react";
 
-export default function ModuleDetailsPage({ params }: { params: { name: string } }) {
-  return <ModuleDetails name={params.name} />;
+export default async function ModuleDetailsPage({ params }: { params: Promise<{ name: string }> }) {
+  const { name } = await params;
+  return <ModuleDetails name={name} />;
 }
 

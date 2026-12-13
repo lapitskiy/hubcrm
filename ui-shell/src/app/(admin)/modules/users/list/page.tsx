@@ -11,6 +11,7 @@ import {
   AdminUserPasswordResetResult,
   AdminUserRole,
   EMPTY_ADMIN_USER_FORM,
+  SALARY_PERCENT_OPTIONS,
   adminUsersFetch,
   canManageUsers,
   cloneForm,
@@ -117,7 +118,7 @@ export default function UsersListPage() {
     setPasswordMessage(null);
   };
 
-  const updateEditingField = (name: keyof AdminUserForm, value: string | boolean | string[]) => {
+  const updateEditingField = (name: keyof AdminUserForm, value: string | number | boolean | string[]) => {
     setEditingForm((prev) => ({ ...prev, [name]: value }));
   };
 
@@ -258,9 +259,35 @@ export default function UsersListPage() {
                         <Label>Должность</Label>
                         <Input value={editingForm.position} onChange={(e) => updateEditingField("position", e.target.value)} />
                       </div>
-                    </div>
+                      <div>
+                        <Label htmlFor="edit-min-salary">Минимальная зарплата</Label>
+                        <Input
+                          id="edit-min-salary"
+                          type="number"
+                          min="0"
+                          step={1}
+                          value={editingForm.minSalary}
+                          onChange={(e) => updateEditingField("minSalary", e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor="edit-salary-percent">Процент зарплаты</Label>
+                        <select
+                          id="edit-salary-percent"
+                          value={editingForm.salaryPercent}
+                          onChange={(e) => updateEditingField("salaryPercent", Number(e.target.value))}
+                          className="h-11 w-full rounded-lg border border-gray-300 bg-transparent px-4 py-2.5 text-sm text-gray-800 shadow-theme-xs focus:border-brand-300 focus:outline-hidden focus:ring-3 focus:ring-brand-500/10 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"
+                        >
+                          {SALARY_PERCENT_OPTIONS.map((percent) => (
+                            <option key={percent} value={percent}>
+                              {percent}%
+                            </option>
+                          ))}
+                        </select>
+                        </div>
+                        </div>
 
-                    <Checkbox checked={editingForm.enabled} onChange={(checked) => updateEditingField("enabled", checked)} label="Активный пользователь" />
+                        <Checkbox checked={editingForm.enabled} onChange={(checked) => updateEditingField("enabled", checked)} label="Активный пользователь" />
 
                     <div>
                       <div className="mb-3 text-sm font-medium text-gray-700 dark:text-gray-300">Права доступа</div>
@@ -323,6 +350,8 @@ export default function UsersListPage() {
                       <div className="grid grid-cols-1 gap-1 text-sm text-gray-600 dark:text-gray-300 md:grid-cols-2 md:gap-x-6">
                         <div>Телефон: {user.phone || "Не указан"}</div>
                         <div>Должность: {user.position || "Не указана"}</div>
+                        <div>Минимальная зарплата: {user.min_salary}</div>
+                        <div>Процент зарплаты: {user.salary_percent}%</div>
                         <div>Логин: {user.username || user.email}</div>
                         <div>Статус: {user.enabled ? "Активен" : "Отключен"}</div>
                       </div>

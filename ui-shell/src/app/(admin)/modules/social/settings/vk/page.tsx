@@ -59,7 +59,7 @@ export default function SocialVkSettingsPage() {
   const getToken = () => (window as any).__hubcrmAccessToken || "";
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadGroups = async (): Promise<VkGroupItem[]> => {

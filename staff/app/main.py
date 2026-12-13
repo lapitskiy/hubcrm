@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Literal
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import psycopg
@@ -373,6 +374,35 @@ def init_db() -> None:
         )
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS staff_violation_kpk_points (
+              violation_id UUID NOT NULL REFERENCES staff_violations(id) ON DELETE CASCADE,
+              kpk_point_id UUID NOT NULL REFERENCES staff_kpk_points(id) ON DELETE CASCADE,
+              PRIMARY KEY (violation_id, kpk_point_id)
+            );
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS staff_violation_comments (
+              id UUID PRIMARY KEY,
+              violation_id UUID NOT NULL REFERENCES staff_violations(id) ON DELETE CASCADE,
+              user_uuid TEXT NOT NULL,
+              comment TEXT NOT NULL,
+              report_id UUID NULL,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+        cur.execute("ALTER TABLE staff_violation_comments ADD COLUMN IF NOT EXISTS report_id UUID NULL;")
+        cur.execute(
+            """
+            INSERT INTO staff_violation_kpk_points (violation_id, kpk_point_id)
+            SELECT id, kpk_point_id FROM staff_violations WHERE kpk_point_id IS NOT NULL
+            ON CONFLICT DO NOTHING;
+            """
+        )
+        cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS attendance_sessions (
               id UUID PRIMARY KEY,
               user_uuid TEXT NOT NULL,
@@ -634,10 +664,57 @@ class AnalyticsSummaryOut(BaseModel):
     total_worked_minutes: int
 
 
+class UserLiteOut(BaseModel):
+    user_uuid: str
+    username: str
+    email: str
+    full_name: str
+
+
 class ViolationCreateIn(BaseModel):
     user_uuid: str = Field(min_length=1, max_length=255)
     kpk_point_id: uuid.UUID | None = None
     comment: str = Field(default="", max_length=8000)
+
+
+class ViolationBulkCreateIn(BaseModel):
+    user_uuid: str = Field(min_length=1, max_length=255)
+    kpk_point_ids: list[uuid.UUID] = Field(min_length=1, max_length=50)
+    comment: str = Field(default="", max_length=8000)
+
+
+class ViolationCommentCreateIn(BaseModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
+class ViolationCloseIn(BaseModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
+class ViolationCommentAttachReportIn(BaseModel):
+    report_id: uuid.UUID
+    comment_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+
+
+class ViolationDecisionIn(BaseModel):
+    status: Literal["confirmed", "rejected"]
+
+
+class ViolationKpkPointOut(BaseModel):
+    id: uuid.UUID
+    chapter_no: int
+    article_no: int
+    point_no: int
+    description: str
+
+
+class ViolationCommentOut(BaseModel):
+    id: uuid.UUID
+    user_uuid: str
+    user_name: str
+    comment: str
+    report_id: uuid.UUID | None = None
+    created_at: datetime
 
 
 class ViolationOut(BaseModel):
@@ -649,11 +726,23 @@ class ViolationOut(BaseModel):
     kpk_article_no: int | None
     kpk_point_no: int | None
     kpk_point_description: str | None
+    kpk_points: list[ViolationKpkPointOut] = Field(default_factory=list)
+    comments: list[ViolationCommentOut] = Field(default_factory=list)
     comment: str
     created_by_uuid: str
     created_by_name: str
     created_at: datetime
     updated_at: datetime
+    status: Literal["pending", "confirmed", "rejected", "closed"]
+    reviewed_by_uuid: str | None = None
+    reviewed_by_name: str | None = None
+    reviewed_at: datetime | None = None
+
+
+class ViolationSummaryOut(BaseModel):
+    total_count: int
+    month_count: int
+    violations: list[ViolationOut] = Field(default_factory=list)
 
 
 app = FastAPI(title="staff", version="0.1.0")
@@ -1053,6 +1142,39 @@ def _load_kpk_tree() -> list[KpkChapterTreeOut]:
 def list_kpk_codex(request: FastAPIRequest) -> list[KpkChapterTreeOut]:
     require_user_uuid(request)
     return _load_kpk_tree()
+
+
+@app.get("/staff/users/search", response_model=list[UserLiteOut])
+def search_staff_users(request: FastAPIRequest, q: str = "", limit: int = 200) -> list[UserLiteOut]:
+    require_user_uuid(request)
+    term = q.strip()
+    max_rows = max(1, min(limit, 500))
+    query = urlencode({"search": term, "max": max_rows} if term else {"max": max_rows})
+    req = Request(
+        f"{KEYCLOAK_INTERNAL_URL}/admin/realms/{KEYCLOAK_REALM}/users?{query}",
+        headers={"authorization": f"Bearer {fetch_keycloak_admin_token()}"},
+        method="GET",
+    )
+    with urlopen(req, timeout=10) as resp:
+        rows = json.loads(resp.read().decode("utf-8") or "[]") or []
+
+    out: list[UserLiteOut] = []
+    for row in rows:
+        username = str((row or {}).get("username") or "").strip()
+        user_uuid = str((row or {}).get("id") or "").strip()
+        if not user_uuid or username.startswith("service-account-"):
+            continue
+        first = str((row or {}).get("firstName") or "").strip()
+        last = str((row or {}).get("lastName") or "").strip()
+        out.append(
+            UserLiteOut(
+                user_uuid=user_uuid,
+                username=username,
+                email=str((row or {}).get("email") or "").strip(),
+                full_name=f"{first} {last}".strip() or username or user_uuid,
+            )
+        )
+    return out
 
 
 @app.post("/staff/kpk/chapters", response_model=KpkChapterTreeOut, status_code=201)
@@ -1869,7 +1991,77 @@ def list_attendance_session_comments(
     ]
 
 
-def violation_out_from_row(row: tuple) -> ViolationOut:
+def load_violation_kpk_points(
+    cur: psycopg.Cursor, violation_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[ViolationKpkPointOut]]:
+    if not violation_ids:
+        return {}
+    cur.execute(
+        """
+        SELECT vkp.violation_id, pt.id, ch.chapter_no, art.article_no, pt.point_no, pt.description
+        FROM staff_violation_kpk_points vkp
+        JOIN staff_kpk_points pt ON pt.id = vkp.kpk_point_id
+        JOIN staff_kpk_articles art ON art.id = pt.article_id
+        JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+        WHERE vkp.violation_id = ANY(%s)
+        ORDER BY ch.chapter_no, art.article_no, pt.point_no
+        """,
+        (violation_ids,),
+    )
+    result: dict[uuid.UUID, list[ViolationKpkPointOut]] = {}
+    for violation_id, point_id, chapter_no, article_no, point_no, description in cur.fetchall():
+        result.setdefault(violation_id, []).append(
+            ViolationKpkPointOut(
+                id=point_id,
+                chapter_no=int(chapter_no),
+                article_no=int(article_no),
+                point_no=int(point_no),
+                description=str(description),
+            )
+        )
+    return result
+
+
+def load_violation_comments(
+    cur: psycopg.Cursor, violation_ids: list[uuid.UUID], report_id: uuid.UUID | None = None
+) -> dict[uuid.UUID, list[ViolationCommentOut]]:
+    if not violation_ids:
+        return {}
+    clauses = ["violation_id = ANY(%s)"]
+    params: list[object] = [violation_ids]
+    if report_id is not None:
+        clauses.append("report_id = %s")
+        params.append(report_id)
+    cur.execute(
+        f"""
+        SELECT violation_id, id, user_uuid, comment, report_id, created_at
+        FROM staff_violation_comments
+        WHERE {" AND ".join(clauses)}
+        ORDER BY created_at ASC
+        """,
+        params,
+    )
+    result: dict[uuid.UUID, list[ViolationCommentOut]] = {}
+    for violation_id, comment_id, user_uuid, comment, row_report_id, created_at in cur.fetchall():
+        result.setdefault(violation_id, []).append(
+            ViolationCommentOut(
+                id=comment_id,
+                user_uuid=str(user_uuid),
+                user_name=user_display_name_from_uuid(str(user_uuid)),
+                comment=str(comment),
+                report_id=row_report_id,
+                created_at=created_at,
+            )
+        )
+    return result
+
+
+def violation_out_from_row(
+    row: tuple,
+    kpk_points_by_violation: dict[uuid.UUID, list[ViolationKpkPointOut]],
+    comments_by_violation: dict[uuid.UUID, list[ViolationCommentOut]],
+) -> ViolationOut:
+    reviewed_by_uuid = str(row[12]) if row[12] is not None else None
     return ViolationOut(
         id=row[0],
         user_uuid=row[1],
@@ -1879,11 +2071,74 @@ def violation_out_from_row(row: tuple) -> ViolationOut:
         kpk_article_no=int(row[4]) if row[4] is not None else None,
         kpk_point_no=int(row[5]) if row[5] is not None else None,
         kpk_point_description=str(row[6]) if row[6] is not None else None,
+        kpk_points=kpk_points_by_violation.get(row[0], []),
+        comments=comments_by_violation.get(row[0], []),
         comment=row[7],
         created_by_uuid=row[8],
         created_by_name=user_display_name_from_uuid(row[8]),
         created_at=row[9],
-        updated_at=row[10]
+        updated_at=row[10],
+        status=row[11],
+        reviewed_by_uuid=reviewed_by_uuid,
+        reviewed_by_name=user_display_name_from_uuid(reviewed_by_uuid) if reviewed_by_uuid else None,
+        reviewed_at=row[13],
+    )
+
+
+@app.get("/staff/violations/me/summary", response_model=ViolationSummaryOut)
+def my_violation_summary(
+    request: FastAPIRequest, limit: int = Query(default=20, ge=1, le=100)
+) -> ViolationSummaryOut:
+    user_uuid = require_user_uuid(request)
+    now = utcnow()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*)::int,
+                COUNT(*) FILTER (WHERE created_at >= %s)::int
+            FROM staff_violations
+            WHERE user_uuid = %s AND status = 'confirmed'
+            """,
+            (month_start, user_uuid),
+        )
+        counters = cur.fetchone() or (0, 0)
+        cur.execute(
+            """
+            SELECT
+                v.id,
+                v.user_uuid,
+                v.kpk_point_id,
+                ch.chapter_no,
+                art.article_no,
+                pt.point_no,
+                pt.description as point_description,
+                v.comment,
+                v.created_by_uuid,
+                v.created_at,
+                v.updated_at,
+                v.status,
+                v.reviewed_by_uuid,
+                v.reviewed_at
+            FROM staff_violations v
+            LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
+            LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
+            LEFT JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+            WHERE v.user_uuid = %s AND v.status = 'confirmed'
+            ORDER BY v.created_at DESC
+            LIMIT %s
+            """,
+            (user_uuid, limit),
+        )
+        rows = cur.fetchall()
+        violation_ids = [row[0] for row in rows]
+        kpk_points_by_violation = load_violation_kpk_points(cur, violation_ids)
+        comments_by_violation = load_violation_comments(cur, violation_ids)
+    return ViolationSummaryOut(
+        total_count=int(counters[0] or 0),
+        month_count=int(counters[1] or 0),
+        violations=[violation_out_from_row(row, kpk_points_by_violation, comments_by_violation) for row in rows],
     )
 
 
@@ -1891,6 +2146,8 @@ def violation_out_from_row(row: tuple) -> ViolationOut:
 def list_violations(
     request: FastAPIRequest,
     user_uuid: str | None = None,
+    created_by_uuid: str | None = None,
+    status: Literal["open", "closed", "all"] | None = None,
     from_date: str | None = None,
     to_date: str | None = None,
     limit: int = Query(default=500, ge=1, le=1000),
@@ -1904,6 +2161,13 @@ def list_violations(
     if user_uuid:
         clauses.append("v.user_uuid = %s")
         params.append(user_uuid)
+    if created_by_uuid:
+        clauses.append("v.created_by_uuid = %s")
+        params.append(created_by_uuid)
+    if status == "open":
+        clauses.append("v.status <> 'closed'")
+    elif status == "closed":
+        clauses.append("v.status = 'closed'")
     
     parsed_from = parse_iso_date(from_date, "from_date")
     parsed_to = parse_iso_date(to_date, "to_date")
@@ -1929,7 +2193,10 @@ def list_violations(
                 v.comment,
                 v.created_by_uuid,
                 v.created_at,
-                v.updated_at
+                v.updated_at,
+                v.status,
+                v.reviewed_by_uuid,
+                v.reviewed_at
             FROM staff_violations v
             LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
             LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
@@ -1941,7 +2208,10 @@ def list_violations(
             [*params, limit, offset],
         )
         rows = cur.fetchall()
-    return [violation_out_from_row(row) for row in rows]
+        violation_ids = [row[0] for row in rows]
+        kpk_points_by_violation = load_violation_kpk_points(cur, violation_ids)
+        comments_by_violation = load_violation_comments(cur, violation_ids)
+    return [violation_out_from_row(row, kpk_points_by_violation, comments_by_violation) for row in rows]
 
 
 @app.post("/staff/violations", response_model=ViolationOut, status_code=201)
@@ -1951,7 +2221,7 @@ def create_violation(body: ViolationCreateIn, request: FastAPIRequest) -> Violat
     now = utcnow()
     comment = body.comment.strip()
     
-    with db() as conn, conn.cursor() as cur:
+    with db() as conn, conn.transaction(), conn.cursor() as cur:
         if body.kpk_point_id is not None:
             cur.execute("SELECT 1 FROM staff_kpk_points WHERE id = %s LIMIT 1", (body.kpk_point_id,))
             if cur.fetchone() is None:
@@ -1974,6 +2244,14 @@ def create_violation(body: ViolationCreateIn, request: FastAPIRequest) -> Violat
                 now,
             )
         )
+        if body.kpk_point_id is not None:
+            cur.execute(
+                """
+                INSERT INTO staff_violation_kpk_points (violation_id, kpk_point_id)
+                VALUES (%s, %s)
+                """,
+                (item_id, body.kpk_point_id),
+            )
         
         cur.execute(
             """
@@ -1988,7 +2266,10 @@ def create_violation(body: ViolationCreateIn, request: FastAPIRequest) -> Violat
                 v.comment,
                 v.created_by_uuid,
                 v.created_at,
-                v.updated_at
+                v.updated_at,
+                v.status,
+                v.reviewed_by_uuid,
+                v.reviewed_at
             FROM staff_violations v
             LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
             LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
@@ -1998,5 +2279,256 @@ def create_violation(body: ViolationCreateIn, request: FastAPIRequest) -> Violat
             (item_id,),
         )
         row = cur.fetchone()
+        kpk_points_by_violation = load_violation_kpk_points(cur, [item_id])
+        comments_by_violation = load_violation_comments(cur, [item_id])
     assert row is not None
-    return violation_out_from_row(row)
+    return violation_out_from_row(row, kpk_points_by_violation, comments_by_violation)
+
+
+@app.post("/staff/violations/bulk", response_model=ViolationOut, status_code=201)
+def create_violation_with_points(body: ViolationBulkCreateIn, request: FastAPIRequest) -> ViolationOut:
+    created_by_uuid = require_user_uuid(request)
+    point_ids = list(dict.fromkeys(body.kpk_point_ids))
+    if len(point_ids) != len(body.kpk_point_ids):
+        raise HTTPException(status_code=400, detail="kpk_point_ids must be unique")
+
+    item_id = uuid.uuid4()
+    now = utcnow()
+    with db() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT id FROM staff_kpk_points WHERE id = ANY(%s)", (point_ids,))
+        existing_ids = {row[0] for row in cur.fetchall()}
+        if existing_ids != set(point_ids):
+            raise HTTPException(status_code=400, detail="one or more kpk_point_ids not found")
+
+        cur.execute(
+            """
+            INSERT INTO staff_violations (
+                id, user_uuid, kpk_point_id, comment, created_by_uuid, created_at, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (item_id, body.user_uuid.strip(), point_ids[0], body.comment.strip(), created_by_uuid, now, now),
+        )
+        for point_id in point_ids:
+            cur.execute(
+                "INSERT INTO staff_violation_kpk_points (violation_id, kpk_point_id) VALUES (%s, %s)",
+                (item_id, point_id),
+            )
+
+        cur.execute(
+            """
+            SELECT
+                v.id, v.user_uuid, v.kpk_point_id, ch.chapter_no, art.article_no,
+                pt.point_no, pt.description, v.comment, v.created_by_uuid,
+                v.created_at, v.updated_at, v.status, v.reviewed_by_uuid, v.reviewed_at
+            FROM staff_violations v
+            JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
+            JOIN staff_kpk_articles art ON art.id = pt.article_id
+            JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+            WHERE v.id = %s
+            """,
+            (item_id,),
+        )
+        row = cur.fetchone()
+        kpk_points_by_violation = load_violation_kpk_points(cur, [item_id])
+        comments_by_violation = load_violation_comments(cur, [item_id])
+    assert row is not None
+    return violation_out_from_row(row, kpk_points_by_violation, comments_by_violation)
+
+
+@app.post("/staff/violations/{violation_id}/comments", response_model=ViolationCommentOut, status_code=201)
+def create_violation_comment(
+    violation_id: uuid.UUID, body: ViolationCommentCreateIn, request: FastAPIRequest
+) -> ViolationCommentOut:
+    user_uuid = require_user_uuid(request)
+    comment = body.comment.strip()
+    if not comment:
+        raise HTTPException(status_code=400, detail="comment is required")
+    comment_id = uuid.uuid4()
+    now = utcnow()
+    with db() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT user_uuid FROM staff_violations WHERE id = %s", (violation_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="violation not found")
+        if str(row[0]).strip() != user_uuid and not is_admin(request):
+            raise HTTPException(status_code=403, detail="you can comment only your own violation")
+        cur.execute(
+            """
+            INSERT INTO staff_violation_comments (id, violation_id, user_uuid, comment, created_at)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (comment_id, violation_id, user_uuid, comment, now),
+        )
+    return ViolationCommentOut(
+        id=comment_id,
+        user_uuid=user_uuid,
+        user_name=user_display_name_from_uuid(user_uuid),
+        comment=comment,
+        report_id=None,
+        created_at=now,
+    )
+
+
+@app.post("/staff/violations/comments/attach-report", response_model=list[ViolationCommentOut])
+def attach_violation_comments_to_report(
+    body: ViolationCommentAttachReportIn, request: FastAPIRequest
+) -> list[ViolationCommentOut]:
+    user_uuid = require_user_uuid(request)
+    comment_ids = list(dict.fromkeys(body.comment_ids))
+    with db() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE staff_violation_comments
+            SET report_id = %s
+            WHERE id = ANY(%s) AND user_uuid = %s
+            RETURNING id, user_uuid, comment, report_id, created_at
+            """,
+            (body.report_id, comment_ids, user_uuid),
+        )
+        rows = cur.fetchall()
+    if len(rows) != len(comment_ids):
+        raise HTTPException(status_code=400, detail="one or more comments not found")
+    return [
+        ViolationCommentOut(
+            id=row[0],
+            user_uuid=str(row[1]),
+            user_name=user_display_name_from_uuid(str(row[1])),
+            comment=str(row[2]),
+            report_id=row[3],
+            created_at=row[4],
+        )
+        for row in rows
+    ]
+
+
+@app.get("/staff/violations/report-comments/{report_id}", response_model=list[ViolationOut])
+def list_report_violation_comments(report_id: uuid.UUID, request: FastAPIRequest) -> list[ViolationOut]:
+    require_user_uuid(request)
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT
+                v.id, v.user_uuid, v.kpk_point_id, ch.chapter_no, art.article_no,
+                pt.point_no, pt.description as point_description, v.comment,
+                v.created_by_uuid, v.created_at, v.updated_at, v.status,
+                v.reviewed_by_uuid, v.reviewed_at
+            FROM staff_violations v
+            JOIN staff_violation_comments vc ON vc.violation_id = v.id
+            LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
+            LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
+            LEFT JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+            WHERE vc.report_id = %s
+            ORDER BY v.created_at DESC
+            """,
+            (report_id,),
+        )
+        rows = cur.fetchall()
+        violation_ids = [row[0] for row in rows]
+        kpk_points_by_violation = load_violation_kpk_points(cur, violation_ids)
+        comments_by_violation = load_violation_comments(cur, violation_ids, report_id=report_id)
+    return [violation_out_from_row(row, kpk_points_by_violation, comments_by_violation) for row in rows]
+
+
+@app.post("/staff/violations/{violation_id}/close", response_model=ViolationOut)
+def close_violation(violation_id: uuid.UUID, body: ViolationCloseIn, request: FastAPIRequest) -> ViolationOut:
+    admin_uuid = require_admin(request)
+    comment = body.comment.strip()
+    if not comment:
+        raise HTTPException(status_code=400, detail="close comment is required")
+    now = utcnow()
+    comment_id = uuid.uuid4()
+    with db() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT status FROM staff_violations WHERE id = %s", (violation_id,))
+        current = cur.fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail="violation not found")
+        if current[0] == "closed":
+            raise HTTPException(status_code=409, detail="violation already closed")
+        cur.execute(
+            """
+            INSERT INTO staff_violation_comments (id, violation_id, user_uuid, comment, created_at)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (comment_id, violation_id, admin_uuid, comment, now),
+        )
+        cur.execute(
+            """
+            UPDATE staff_violations
+            SET status = 'closed', reviewed_by_uuid = %s, reviewed_at = %s, updated_at = %s
+            WHERE id = %s
+            """,
+            (admin_uuid, now, now, violation_id),
+        )
+        cur.execute(
+            """
+            SELECT
+                v.id, v.user_uuid, v.kpk_point_id, ch.chapter_no, art.article_no,
+                pt.point_no, pt.description as point_description, v.comment,
+                v.created_by_uuid, v.created_at, v.updated_at, v.status,
+                v.reviewed_by_uuid, v.reviewed_at
+            FROM staff_violations v
+            LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
+            LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
+            LEFT JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+            WHERE v.id = %s
+            """,
+            (violation_id,),
+        )
+        row = cur.fetchone()
+        kpk_points_by_violation = load_violation_kpk_points(cur, [violation_id])
+        comments_by_violation = load_violation_comments(cur, [violation_id])
+    assert row is not None
+    return violation_out_from_row(row, kpk_points_by_violation, comments_by_violation)
+
+
+@app.post("/staff/violations/{violation_id}/decision", response_model=ViolationOut)
+def decide_violation(violation_id: uuid.UUID, body: ViolationDecisionIn, request: FastAPIRequest) -> ViolationOut:
+    reviewed_by_uuid = require_user_uuid(request)
+    now = utcnow()
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT status FROM staff_violations WHERE id = %s", (violation_id,))
+        current = cur.fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail="violation not found")
+        if current[0] != "pending":
+            raise HTTPException(status_code=409, detail="violation already reviewed")
+
+        cur.execute(
+            """
+            UPDATE staff_violations
+            SET status = %s, reviewed_by_uuid = %s, reviewed_at = %s, updated_at = %s
+            WHERE id = %s
+            """,
+            (body.status, reviewed_by_uuid, now, now, violation_id),
+        )
+        cur.execute(
+            """
+            SELECT
+                v.id,
+                v.user_uuid,
+                v.kpk_point_id,
+                ch.chapter_no,
+                art.article_no,
+                pt.point_no,
+                pt.description as point_description,
+                v.comment,
+                v.created_by_uuid,
+                v.created_at,
+                v.updated_at,
+                v.status,
+                v.reviewed_by_uuid,
+                v.reviewed_at
+            FROM staff_violations v
+            LEFT JOIN staff_kpk_points pt ON pt.id = v.kpk_point_id
+            LEFT JOIN staff_kpk_articles art ON art.id = pt.article_id
+            LEFT JOIN staff_kpk_chapters ch ON ch.id = art.chapter_id
+            WHERE v.id = %s
+            """,
+            (violation_id,),
+        )
+        row = cur.fetchone()
+        kpk_points_by_violation = load_violation_kpk_points(cur, [violation_id])
+        comments_by_violation = load_violation_comments(cur, [violation_id])
+    assert row is not None
+    return violation_out_from_row(row, kpk_points_by_violation, comments_by_violation)

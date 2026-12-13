@@ -158,19 +158,19 @@ export default function OzonFinancesPage() {
       {data?.all_totals && (
         <div className="grid grid-cols-2 gap-3 mb-6">
           <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
-            <div className="text-xs text-gray-500 mb-1">Денег к выплате</div>
-            <div className="text-lg font-semibold">₽{data.all_totals.all_total_price_sum}</div>
+            <div className="text-xs text-gray-500 mb-1">Total PnL за всё время</div>
+            <div className="text-lg font-semibold">₽{data.lifetime_totals?.all_posttax_profit_sum ?? data.all_totals.all_posttax_profit_sum}</div>
           </div>
           <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
-            <div className="text-xs text-gray-500 mb-1">Чистая без опта</div>
-            <div className="text-lg font-semibold">₽{data.all_totals.all_net_profit_sum}</div>
-          </div>
-          <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
-            <div className="text-xs text-gray-500 mb-1">После 6% налог</div>
+            <div className="text-xs text-gray-500 mb-1">PnL за период</div>
             <div className="text-lg font-semibold">₽{data.all_totals.all_posttax_profit_sum}</div>
           </div>
           <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
-            <div className="text-xs text-gray-500 mb-1">Продано товара</div>
+            <div className="text-xs text-gray-500 mb-1">Денег к выплате за период</div>
+            <div className="text-lg font-semibold">₽{data.all_totals.all_total_price_sum}</div>
+          </div>
+          <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
+            <div className="text-xs text-gray-500 mb-1">Продано товара за период</div>
             <div className="text-lg font-semibold">{data.all_totals.all_quantity}</div>
           </div>
         </div>

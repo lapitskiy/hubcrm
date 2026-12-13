@@ -6,11 +6,12 @@ import smtplib
 import os
 import secrets
 import string
+import time
 from email.message import EmailMessage
 from email.utils import formataddr
 from pathlib import Path
 import ssl
-from typing import Iterable, Any
+from typing import Iterable, Any, Literal
 import logging
 
 import httpx
@@ -19,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def env(name: str, default: str | None = None) -> str:
@@ -53,6 +54,8 @@ KEYCLOAK_ADMIN_USERS_URL = f"{KEYCLOAK_INTERNAL_URL}/admin/realms/{KEYCLOAK_REAL
 
 _jwk_client = jwt.PyJWKClient(JWKS_URL)
 logger = logging.getLogger("gateway.auth")
+TENANT_CONTEXT_CACHE_TTL_SECONDS = 60
+_tenant_context_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
 
 CASES_URL = env("CASES_BASE_URL", os.getenv("CASES_URL", "http://core-cases:8000"))
 REGISTRY_URL = env("REGISTRY_BASE_URL", os.getenv("REGISTRY_URL", "http://plugin-registry:8000"))
@@ -67,6 +70,8 @@ SKUPKA_URL = env("SKUPKA_BASE_URL", os.getenv("SKUPKA_URL", "http://skupka:8000"
 SOCIAL_URL = env("SOCIAL_BASE_URL", os.getenv("SOCIAL_URL", "http://social:8000"))
 STAFF_URL = env("STAFF_BASE_URL", os.getenv("STAFF_URL", "http://staff:8000"))
 COMMUNICATIONS_URL = env("COMMUNICATIONS_BASE_URL", os.getenv("COMMUNICATIONS_URL", "http://communications:8000"))
+MESSENGERS_URL = env("MESSENGERS_BASE_URL", "http://messengers-api:8000")
+MESSENGERS_BOT_URL = env("MESSENGERS_BOT_BASE_URL", "http://messengers-bot:8000")
 
 
 HOP_BY_HOP_HEADERS = {
@@ -194,6 +199,13 @@ def keycloak_attr_value(attrs: Any, name: str) -> str:
     return normalize_text(raw, 255)
 
 
+def parse_int_attr(value: str, default: int) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
 def is_assignable_realm_role(role_name: str) -> bool:
     if not role_name:
         return False
@@ -220,6 +232,8 @@ def build_user_out(user: dict[str, Any], role_names: list[str]) -> "UserOut":
         full_name=full_name,
         phone=keycloak_attr_value(attrs, "phone"),
         position=keycloak_attr_value(attrs, "position"),
+        min_salary=parse_int_attr(keycloak_attr_value(attrs, "min_salary"), 0),
+        salary_percent=parse_int_attr(keycloak_attr_value(attrs, "salary_percent"), 30),
         enabled=bool(user.get("enabled", True)),
         roles=sorted(normalize_role_names(role_names)),
     )
@@ -307,8 +321,17 @@ class UserUpsertIn(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     phone: str = Field(default="", max_length=100)
     position: str = Field(default="", max_length=150)
+    min_salary: int = Field(default=0, ge=0, strict=True, le=9007199254740991)
+    salary_percent: Literal[30, 40, 50] = 30
     enabled: bool = True
     roles: list[str] = Field(default_factory=list)
+
+    @field_validator("salary_percent", mode="before")
+    @classmethod
+    def validate_salary_percent(cls, value: Any) -> Any:
+        if type(value) is not int:
+            raise ValueError("salary percent must be an integer")
+        return value
 
 
 class UserOut(BaseModel):
@@ -320,6 +343,8 @@ class UserOut(BaseModel):
     full_name: str
     phone: str
     position: str
+    min_salary: int = 0
+    salary_percent: int = 30
     enabled: bool
     roles: list[str]
 
@@ -330,6 +355,8 @@ class UserCreateOut(UserOut):
 
 class UserCreateIn(UserUpsertIn):
     send_email: bool = False
+    module_names: list[str] = Field(default_factory=list)
+    access_role: str = Field(default="viewer", min_length=1, max_length=50)
 
 
 class UserPasswordResetIn(BaseModel):
@@ -343,6 +370,11 @@ class UserPasswordResetOut(BaseModel):
     email: str
     temporary_password: str
     email_sent: bool
+
+
+class ProfileSalaryOut(BaseModel):
+    min_salary: int = 0
+    salary_percent: int = 30
 
 
 class ProfileAvatarIn(BaseModel):
@@ -559,6 +591,8 @@ def is_public(request: Request) -> bool:
         return True
     if path == "/social/vk/callback":
         return request.method.upper() == "POST"
+    if path == "/messengers/max/webhook":
+        return request.method.upper() == "POST"
     # UI uses this unauthenticated
     if path.startswith("/plugins"):
         return request.method.upper() == "GET"
@@ -638,6 +672,12 @@ async def resolve_tenant_context(request: Request, user_uuid: str, user_roles: l
     if requested_tenant_id:
         headers["x-tenant-id"] = requested_tenant_id
 
+    cache_key = (user_uuid, requested_tenant_id, tuple(sorted(user_roles)))
+    now = time.monotonic()
+    cached = _tenant_context_cache.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.get(f"{REGISTRY_URL}/plugins/tenants/current", headers=headers)
     if not is_success_response(resp):
@@ -646,6 +686,7 @@ async def resolve_tenant_context(request: Request, user_uuid: str, user_roles: l
     tenant_id = normalize_text(payload.get("tenant_id"), 255)
     if not tenant_id:
         raise HTTPException(status_code=502, detail="tenant context is empty")
+    _tenant_context_cache[cache_key] = (now + TENANT_CONTEXT_CACHE_TTL_SECONDS, payload)
     return payload
 
 
@@ -784,7 +825,11 @@ async def list_users(request: Request, q: str = "") -> list[UserOut]:
 
 @app.post("/users", response_model=UserCreateOut, status_code=201)
 async def create_user(body: UserCreateIn, request: Request) -> UserCreateOut:
-    await require_users_manage_access(request)
+    token_payload = await require_users_manage_access(request)
+    creator_uuid = normalize_text(token_payload.get("sub"), 255)
+    creator_roles = extract_roles(token_payload)
+    tenant_ctx = await resolve_tenant_context(request, creator_uuid, creator_roles)
+    tenant_id = normalize_text(tenant_ctx.get("tenant_id"), 255)
     smtp_config = load_smtp_config() if body.send_email else None
     if body.send_email:
         assert_smtp_configured(smtp_config or {})
@@ -801,6 +846,8 @@ async def create_user(body: UserCreateIn, request: Request) -> UserCreateOut:
         "attributes": {
             "phone": [normalize_text(body.phone, 100)],
             "position": [normalize_text(body.position, 150)],
+            "min_salary": [str(body.min_salary)],
+            "salary_percent": [str(body.salary_percent)],
         },
         "credentials": [
             {
@@ -832,6 +879,24 @@ async def create_user(body: UserCreateIn, request: Request) -> UserCreateOut:
                 raise HTTPException(status_code=502, detail="failed to resolve created user id")
             user_id = normalize_text((lookup_resp.json()[0] or {}).get("id"), 255)
         await sync_user_roles(client, headers, user_id, body.roles, role_map)
+        access_resp = await client.put(
+            f"{REGISTRY_URL}/plugins/access/users/{user_id}",
+            headers={
+                "content-type": "application/json",
+                "x-user-uuid": creator_uuid,
+                "x-user-roles": ",".join(creator_roles),
+                "x-tenant-id": tenant_id,
+            },
+            json={
+                "module_names": [normalize_text(m, 100) for m in body.module_names if normalize_text(m, 100)],
+                "role": normalize_text(body.access_role, 50) or "viewer",
+            },
+        )
+        if not is_success_response(access_resp):
+            raise HTTPException(
+                status_code=502,
+                detail=f"failed to assign tenant access: {access_resp.status_code} {access_resp.text}",
+            )
         user = await fetch_user_by_id(client, headers, user_id)
         role_names = await fetch_user_role_names(client, headers, user_id)
 
@@ -867,12 +932,22 @@ async def update_user(user_id: str, body: UserUpsertIn, request: Request) -> Use
         "attributes": {
             "phone": [normalize_text(body.phone, 100)],
             "position": [normalize_text(body.position, 150)],
+            "min_salary": [str(body.min_salary)],
+            "salary_percent": [str(body.salary_percent)],
         },
     }
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         _, role_map = await fetch_assignable_roles(client, headers)
-        await fetch_user_by_id(client, headers, user_id)
+        existing_user = await fetch_user_by_id(client, headers, user_id)
+        existing_attributes = existing_user.get("attributes") or {}
+        payload["attributes"] = {**existing_attributes, **payload["attributes"]}
+        for field in ("min_salary", "salary_percent"):
+            if field not in body.model_fields_set:
+                if field in existing_attributes:
+                    payload["attributes"][field] = existing_attributes[field]
+                else:
+                    payload["attributes"].pop(field)
         update_resp = await client.put(
             f"{KEYCLOAK_ADMIN_USERS_URL}/{user_id}",
             headers={**headers, "content-type": "application/json"},
@@ -931,6 +1006,18 @@ async def reset_user_password(user_id: str, body: UserPasswordResetIn, request: 
         temporary_password=password,
         email_sent=body.send_email,
     )
+
+
+@app.get("/profile/salary", response_model=ProfileSalaryOut)
+async def get_profile_salary(request: Request) -> ProfileSalaryOut:
+    user_uuid = require_current_user_uuid(request)
+    headers = await keycloak_admin_headers()
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        user = await fetch_user_by_id(client, headers, user_uuid)
+    attrs = user.get("attributes")
+    min_salary = parse_int_attr(keycloak_attr_value(attrs, "min_salary"), 0)
+    salary_percent = parse_int_attr(keycloak_attr_value(attrs, "salary_percent"), 30)
+    return ProfileSalaryOut(min_salary=max(0, min_salary), salary_percent=salary_percent)
 
 
 @app.get("/profile/avatar", response_model=ProfileAvatarOut)
@@ -997,6 +1084,16 @@ async def documents_proxy(request: Request, rest: str) -> Response:
 async def contacts_proxy(request: Request, rest: str) -> Response:
     upstream_path = rest if rest else "/"
     return await proxy(request, CONTACTS_URL, upstream_path)
+
+
+@app.post("/messengers/max/webhook")
+async def messengers_max_webhook(request: Request) -> Response:
+    return await proxy(request, MESSENGERS_BOT_URL, "/max/webhook")
+
+
+@app.api_route("/messengers{rest:path}", methods=["GET", "POST", "DELETE"])
+async def messengers_proxy(request: Request, rest: str) -> Response:
+    return await proxy(request, MESSENGERS_URL, rest or "/")
 
 
 @app.api_route("/orders{rest:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE"])

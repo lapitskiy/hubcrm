@@ -38,7 +38,7 @@ services:
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
-    command: ["start-dev", "--import-realm"]
+    command: ["start", "--import-realm"]
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
@@ -50,6 +50,8 @@ services:
       KC_HOSTNAME_URL: ${KEYCLOAK_PUBLIC_URL:-https://crm.central-service.ru:3443}
       KC_HOSTNAME_STRICT: "false"
       KC_PROXY_HEADERS: "xforwarded"
+      KC_HTTP_ENABLED: "true"
+      JAVA_OPTS_APPEND: "-Xms256m -Xmx1g"
     depends_on:
       keycloak-db:
         condition: service_healthy
@@ -568,6 +570,55 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  messengers-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: messengers
+      POSTGRES_USER: messengers
+      POSTGRES_PASSWORD: ${MESSENGERS_DB_PASSWORD:?Set MESSENGERS_DB_PASSWORD}
+    volumes:
+      - messengers-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U messengers"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  messengers-api:
+    build: ./messengers
+    environment:
+      DATABASE_URL: postgresql://messengers:${MESSENGERS_DB_PASSWORD:?Set MESSENGERS_DB_PASSWORD}@messengers-db:5432/messengers
+      MESSENGERS_PIN_SECRET: ${MESSENGERS_PIN_SECRET:?Set MESSENGERS_PIN_SECRET}
+    depends_on:
+      messengers-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  messengers-bot:
+    build: ./messengers
+    command: ["python", "-m", "uvicorn", "app.bot:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://messengers:${MESSENGERS_DB_PASSWORD:?Set MESSENGERS_DB_PASSWORD}@messengers-db:5432/messengers
+      MESSENGERS_PIN_SECRET: ${MESSENGERS_PIN_SECRET:?Set MESSENGERS_PIN_SECRET}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:-}
+      MAX_WEBHOOK_SECRET: ${MAX_WEBHOOK_SECRET:-}
+      MAX_WEBHOOK_URL: ${MAX_WEBHOOK_URL:-}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-hubcrm}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD}
+    depends_on:
+      messengers-api:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+    restart: unless-stopped
+
   # --- Gateway + UI ---
   gateway:
     build: ./gateway
@@ -598,6 +649,8 @@ services:
       SOCIAL_BASE_URL: http://social:8000
       STAFF_BASE_URL: http://staff:8000
       COMMUNICATIONS_BASE_URL: http://communications:8000
+      MESSENGERS_BASE_URL: http://messengers-api:8000
+      MESSENGERS_BOT_BASE_URL: http://messengers-bot:8000
     depends_on:
       keycloak:
         condition: service_started
@@ -642,13 +695,13 @@ services:
     working_dir: /app
     command: >
       sh -lc "if [ ! -x node_modules/.bin/next ]; then npm install --no-audit --no-fund; fi &&
-      npm run dev -- --hostname 0.0.0.0 --port 3000"
+      if [ ! -f .next/BUILD_ID ]; then npm run build; fi &&
+      npm run start -- --hostname 0.0.0.0 --port 3000"
     environment:
       NEXT_PUBLIC_GATEWAY_URL: ${GATEWAY_PUBLIC_URL:-https://crm.central-service.ru:3443/api}
       NEXT_PUBLIC_KEYCLOAK_URL: ${KEYCLOAK_PUBLIC_URL:-https://crm.central-service.ru:3443}
       NEXT_PUBLIC_KEYCLOAK_REALM: ${KEYCLOAK_REALM:-hubcrm}
       NEXT_PUBLIC_KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-hubcrm-ui}
-      WATCHPACK_POLLING: "true"
     volumes:
       - ./ui-shell:/app
       - ui-shell-node-modules:/app/node_modules
@@ -685,4 +738,5 @@ volumes:
   social-db-data:
   staff-db-data:
   communications-db-data:
+  messengers-db-data:
   ui-shell-node-modules:

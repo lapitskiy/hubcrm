@@ -1,0 +1,82 @@
+x-restart-policy: &restart-policy
+  restart: unless-stopped
+
+services:
+  redis:
+    <<: *restart-policy
+  clickhouse:
+    <<: *restart-policy
+  keycloak-db:
+    <<: *restart-policy
+  keycloak:
+    <<: *restart-policy
+  keycloak-https:
+    <<: *restart-policy
+  cases-db:
+    <<: *restart-policy
+  registry-db:
+    <<: *restart-policy
+  accounting-db:
+    <<: *restart-policy
+  documents-db:
+    <<: *restart-policy
+  contacts-db:
+    <<: *restart-policy
+  orders-db:
+    <<: *restart-policy
+  ai-memory-db:
+    <<: *restart-policy
+  warehouses-db:
+    <<: *restart-policy
+  skupka-db:
+    <<: *restart-policy
+  social-db:
+    <<: *restart-policy
+  finance-db:
+    <<: *restart-policy
+  staff-db:
+    <<: *restart-policy
+  communications-db:
+    <<: *restart-policy
+  messengers-db:
+    <<: *restart-policy
+  messengers-api:
+    <<: *restart-policy
+  messengers-bot:
+    <<: *restart-policy
+  core-cases:
+    <<: *restart-policy
+  plugin-registry:
+    <<: *restart-policy
+  accounting:
+    <<: *restart-policy
+  documents:
+    <<: *restart-policy
+  contacts:
+    <<: *restart-policy
+  orders:
+    <<: *restart-policy
+  ai-memory:
+    <<: *restart-policy
+  finance:
+    <<: *restart-policy
+  warehouses:
+    <<: *restart-policy
+  skupka:
+    <<: *restart-policy
+  social:
+    <<: *restart-policy
+  staff:
+    <<: *restart-policy
+  communications:
+    <<: *restart-policy
+  analytics-consumer:
+    <<: *restart-policy
+  gateway:
+    <<: *restart-policy
+  gateway-https:
+    <<: *restart-policy
+  ui-shell:
+    <<: *restart-policy
+  ui-shell-https:
+    <<: *restart-policy

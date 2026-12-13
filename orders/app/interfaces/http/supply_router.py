@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -88,6 +89,15 @@ class SupplyRequestReminderOut(BaseModel):
     serial_model: str = ""
     created_at: str
     days_overdue: int = 0
+
+
+class SupplyRequestReminderReadIn(BaseModel):
+    id: UUID
+
+
+class SupplyRequestReminderReadOut(BaseModel):
+    id: UUID
+    read_at: datetime
 
 
 def _normalize_display_status(raw_display_status: object) -> str | None:
@@ -391,17 +401,22 @@ def list_supply_requests(
 
 
 @router.get("/reminders", response_model=list[SupplyRequestReminderOut])
-def list_supply_request_reminders(request: Request, limit: int = 20) -> list[SupplyRequestReminderOut]:
+def list_supply_request_reminders(
+    request: Request, limit: int = 20, unread_only: bool = False
+) -> list[SupplyRequestReminderOut]:
     conn = None
     try:
         safe_limit = max(1, min(int(limit), 100))
         tenant_id = _require_tenant_id(request)
+        user_uuid = _require_user_uuid(request)
         params: list = [tenant_id]
         where_parts: list[str] = [
             "sr.tenant_id = %s",
             "COALESCE(sr.display_status, '') <> 'Закрыто'",
             "sr.created_at <= (NOW() - INTERVAL '3 days')",
         ]
+        if unread_only:
+            where_parts.append("rr.read_at IS NULL")
         access_sql = _build_access_sql(request, params).strip()
         if access_sql:
             if access_sql.startswith("AND "):
@@ -421,13 +436,17 @@ def list_supply_request_reminders(request: Request, limit: int = 20) -> list[Sup
                   GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sr.created_at)) / 86400)::int) AS days_overdue
                 FROM supply_requests sr
                 JOIN orders o ON o.id = sr.order_id
+                LEFT JOIN order_feed_notification_reads rr
+                  ON rr.tenant_id = sr.tenant_id
+                 AND rr.recipient_user_uuid = %s
+                 AND rr.event_key = ('supply_reminder:' || sr.id::text)
                 """
                 + where_sql
                 + """
                 ORDER BY sr.created_at ASC, o.order_number ASC NULLS LAST
                 LIMIT %s
                 """,
-                tuple(params + [safe_limit]),
+                tuple([user_uuid] + params + [safe_limit]),
             )
             rows = cur.fetchall()
         return [
@@ -444,6 +463,44 @@ def list_supply_request_reminders(request: Request, limit: int = 20) -> list[Sup
     except HTTPException:
         raise
     except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@router.post("/reminders/read", response_model=SupplyRequestReminderReadOut)
+def mark_supply_request_reminder_read(
+    payload: SupplyRequestReminderReadIn, request: Request
+) -> SupplyRequestReminderReadOut:
+    conn = None
+    try:
+        tenant_id = _require_tenant_id(request)
+        user_uuid = _require_user_uuid(request)
+        conn = get_connection()
+        with conn.cursor() as cur:
+            _ensure_supply_request_access(cur, request, payload.id)
+            cur.execute(
+                """
+                INSERT INTO order_feed_notification_reads
+                  (tenant_id, id, recipient_user_uuid, event_key, read_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (tenant_id, recipient_user_uuid, event_key)
+                DO UPDATE SET read_at = COALESCE(order_feed_notification_reads.read_at, EXCLUDED.read_at)
+                RETURNING read_at
+                """,
+                (tenant_id, uuid4(), user_uuid, f"supply_reminder:{payload.id}"),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return SupplyRequestReminderReadOut(id=payload.id, read_at=row[0])
+    except HTTPException:
+        if conn is not None:
+            conn.rollback()
+        raise
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         if conn is not None:

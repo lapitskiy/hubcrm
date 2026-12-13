@@ -22,6 +22,14 @@ type PrintFormListItem = {
   updated_at: string;
 };
 
+type ScenarioBinding = {
+  scenario_key: string;
+  label: string;
+  form_id: string | null;
+  form_title: string;
+  qz_enabled: boolean;
+};
+
 type PrintFormDetails = {
   id: string;
   title: string;
@@ -76,10 +84,12 @@ export default function PrintFormsListPage() {
   const [details, setDetails] = useState<Record<string, PrintFormDetails>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [bindings, setBindings] = useState<ScenarioBinding[]>([]);
+  const [bindingBusyKey, setBindingBusyKey] = useState<string>("");
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const load = async () => {
@@ -91,16 +101,51 @@ export default function PrintFormsListPage() {
     setItems((await resp.json()) as PrintFormListItem[]);
   };
 
+  const loadBindings = async () => {
+    const resp = await fetch(`${base}/documents/print/scenario-bindings`, { cache: "no-store", headers: authHeaders() });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`scenario bindings load failed: ${resp.status} ${body}`);
+    }
+    setBindings((await resp.json()) as ScenarioBinding[]);
+  };
+
   useEffect(() => {
     (async () => {
       try {
-        await load();
+        await Promise.all([load(), loadBindings()]);
       } catch (e: any) {
         setError(e?.message || "failed to load forms");
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const onToggleBinding = async (scenarioKey: string, formId: string, checked: boolean) => {
+    setBindingBusyKey(scenarioKey);
+    setError(null);
+    try {
+      const resp = checked
+        ? await fetch(`${base}/documents/print/scenario-bindings/${encodeURIComponent(scenarioKey)}`, {
+            method: "PUT",
+            headers: { ...authHeaders(), "content-type": "application/json" },
+            body: JSON.stringify({ form_id: formId }),
+          })
+        : await fetch(`${base}/documents/print/scenario-bindings/${encodeURIComponent(scenarioKey)}`, {
+            method: "DELETE",
+            headers: authHeaders(),
+          });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`scenario binding update failed: ${resp.status} ${body}`);
+      }
+      await loadBindings();
+    } catch (e: any) {
+      setError(e?.message || "scenario binding update failed");
+    } finally {
+      setBindingBusyKey("");
+    }
+  };
 
   const ensureDetails = async (id: string): Promise<PrintFormDetails> => {
     if (details[id]) return details[id];
@@ -285,6 +330,29 @@ export default function PrintFormsListPage() {
                       <TrashBinIcon className="w-4 h-4" />
                       Удалить
                     </button>
+                  </div>
+
+                  <div className="px-4 pb-3 flex flex-wrap items-center gap-3">
+                    <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 w-full">
+                      Где используется
+                    </div>
+                    {bindings.map((b) => {
+                      const checked = b.form_id === f.id;
+                      return (
+                        <label
+                          key={b.scenario_key}
+                          className="flex items-center gap-1.5 text-sm text-gray-700 dark:text-gray-300"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={bindingBusyKey === b.scenario_key}
+                            onChange={(e) => void onToggleBinding(b.scenario_key, f.id, e.target.checked)}
+                          />
+                          {b.label}
+                        </label>
+                      );
+                    })}
                   </div>
 
                   {isOpen && (

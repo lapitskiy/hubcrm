@@ -113,7 +113,7 @@ def list_accessible_service_categories(request: Request) -> list[ServiceCategory
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT sc.id, sc.name, sc.created_at
+                SELECT sc.id, sc.name, sc.requires_jewelry_metrics, sc.created_at
                 FROM service_categories sc
                 JOIN service_category_access sca ON sca.service_category_id = sc.id
                 WHERE sca.user_uuid = %s
@@ -122,7 +122,10 @@ def list_accessible_service_categories(request: Request) -> list[ServiceCategory
                 (user_uuid,),
             )
             rows = cur.fetchall()
-        return [ServiceCategoryOut(id=row[0], name=row[1], created_at=row[2]) for row in rows]
+        return [
+            ServiceCategoryOut(id=row[0], name=row[1], requires_jewelry_metrics=row[2], created_at=row[3])
+            for row in rows
+        ]
     except HTTPException:
         raise
     except Exception as exc:

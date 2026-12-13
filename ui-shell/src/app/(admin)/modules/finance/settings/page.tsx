@@ -31,7 +31,7 @@ export default function FinanceSettingsPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   useEffect(() => {

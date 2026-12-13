@@ -85,7 +85,7 @@ export default function SkupkaSettingsCategoriesPage() {
         // Keep token empty; backend will return 401 with explicit detail.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const withAuth = async (init: RequestInit = {}, forceRefresh = false): Promise<RequestInit> => {

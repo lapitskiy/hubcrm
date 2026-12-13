@@ -3,6 +3,7 @@ import React from "react";
 import StatisticsChart from "@/components/ecommerce/StatisticsChart";
 import RecentOrders from "@/components/ecommerce/RecentOrders";
 import PendingReportsCard from "@/components/orders/PendingReportsCard";
+import StaffViolationsSummaryCard from "@/components/staff/StaffViolationsSummaryCard";
 
 export const metadata: Metadata = {
   title: "Главная",
@@ -18,6 +19,10 @@ export default function Ecommerce() {
 
       <div className="col-span-12">
         <PendingReportsCard />
+      </div>
+
+      <div className="col-span-12">
+        <StaffViolationsSummaryCard />
       </div>
 
       <div className="col-span-12">

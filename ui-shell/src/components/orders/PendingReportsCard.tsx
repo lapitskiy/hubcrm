@@ -76,7 +76,7 @@ export default function PendingReportsCard() {
       token = String(kc.token || "").trim();
       if (token) (window as any).__hubcrmAccessToken = token;
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   }, []);
 
   const load = useCallback(async () => {
@@ -105,7 +105,7 @@ export default function PendingReportsCard() {
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const headers = await authHeaders().catch(() => ({}));
+      const headers = await authHeaders().catch(() => ({} as Record<string, string>));
       const token = String(headers.authorization || "").replace(/^Bearer\s+/i, "");
       if (!alive) return;
       const nextIsAdmin = isAdminToken(token);
@@ -191,7 +191,7 @@ export default function PendingReportsCard() {
               {items.map((item) => (
                 <TableRow key={item.id}>
                   <TableCell className="py-3 text-start text-theme-sm text-gray-800 dark:text-white/90">
-                    <Link href={`/modules/orders/report/list?open_report_id=${encodeURIComponent(item.id)}`} className="font-medium text-brand-500 hover:text-brand-600">
+                    <Link href={`/modules/orders/report/list?report_ids=${encodeURIComponent(item.id)}&open_report_id=${encodeURIComponent(item.id)}`} className="font-medium text-brand-500 hover:text-brand-600">
                       #{item.report_number} от {item.report_date}
                     </Link>
                   </TableCell>

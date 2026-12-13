@@ -1,6 +1,7 @@
 "use client";
 
 import { getGatewayBaseUrl } from "@/lib/gateway";
+import { orderPaymentMethodLabel, type OrderPaymentMethod } from "@/lib/orderPaymentMethod";
 import React, { useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Button from "@/components/ui/button/Button";
@@ -37,8 +38,16 @@ type FinanceLine = {
   prepayment?: number | null;
   cost_price?: number | null;
   currency: string;
-  payment_method: "card" | "cash" | null;
+  payment_method: OrderPaymentMethod | null;
   is_paid: boolean;
+};
+
+type FinanceLineDraft = {
+  amount: string;
+  prepayment: string;
+  cost_price: string;
+  is_paid: "yes" | "no";
+  payment_method: OrderPaymentMethod | null;
 };
 
 type FinanceHistoryItem = {
@@ -108,7 +117,10 @@ export default function FinanceMoneyPage() {
   const [historyLoadingByOrder, setHistoryLoadingByOrder] = useState<Record<string, boolean>>({});
   const [historyErrorByOrder, setHistoryErrorByOrder] = useState<Record<string, string>>({});
   const [lineDraftById, setLineDraftById] = useState<
-    Record<string, { amount: string; prepayment: string; cost_price: string; is_paid: "yes" | "no" }>
+    Record<string, FinanceLineDraft>
+  >({});
+  const [paymentEventByLineId, setPaymentEventByLineId] = useState<
+    Record<string, "" | "additional_payment" | "adjustment">
   >({});
   const [lineSavingById, setLineSavingById] = useState<Record<string, boolean>>({});
   const [workTypeNameById, setWorkTypeNameById] = useState<Record<string, string>>({});
@@ -132,7 +144,7 @@ export default function FinanceMoneyPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const fetchFinanceLines = async (orderId: string): Promise<FinanceLine[]> => {
@@ -160,7 +172,7 @@ export default function FinanceMoneyPage() {
   };
 
   const hydrateLineDrafts = (nextFinanceByOrder: Record<string, FinanceLine[]>) => {
-    const nextDrafts: Record<string, { amount: string; prepayment: string; cost_price: string; is_paid: "yes" | "no" }> = {};
+    const nextDrafts: Record<string, FinanceLineDraft> = {};
     for (const lines of Object.values(nextFinanceByOrder)) {
       for (const line of lines) {
         nextDrafts[line.id] = {
@@ -168,7 +180,8 @@ export default function FinanceMoneyPage() {
           prepayment: line.prepayment == null ? "" : String(line.prepayment),
           cost_price: line.cost_price == null ? "" : String(line.cost_price),
           is_paid: line.is_paid ? "yes" : "no",
-        };
+          payment_method: line.payment_method,
+          };
       }
     }
     setLineDraftById(nextDrafts);
@@ -218,7 +231,7 @@ export default function FinanceMoneyPage() {
             const lines = await fetchFinanceLines(order.id);
             return [order.id, lines] as const;
           } catch {
-            return [order.id, []] as const;
+            return [order.id, [] as FinanceLine[]] as const;
           }
         })
       );
@@ -343,6 +356,12 @@ export default function FinanceMoneyPage() {
       setError("Себестоимость должна быть числом");
       return;
     }
+    const needsPaymentEvent = line.is_paid && draft.is_paid === "yes" && amount > Number(line.amount);
+    const paymentEvent = paymentEventByLineId[line.id] || "";
+    if (needsPaymentEvent && !paymentEvent) {
+      setError("Укажите: это новая доплата или только корректировка суммы.");
+      return;
+    }
     setLineSavingById((prev) => ({ ...prev, [line.id]: true }));
     setError(null);
     try {
@@ -356,8 +375,9 @@ export default function FinanceMoneyPage() {
           prepayment,
           cost_price: costPrice,
           currency: line.currency,
-          payment_method: line.payment_method,
+          payment_method: draft.payment_method,
           is_paid: draft.is_paid === "yes",
+          payment_event: needsPaymentEvent ? paymentEvent : null,
         }),
       });
       if (!resp.ok) {
@@ -381,13 +401,15 @@ export default function FinanceMoneyPage() {
           prepayment: updated.prepayment == null ? "" : String(updated.prepayment),
           cost_price: updated.cost_price == null ? "" : String(updated.cost_price),
           is_paid: updated.is_paid ? "yes" : "no",
-        },
+          payment_method: updated.payment_method,
+          },
       }));
       setHistoryByOrder((prev) => {
         const next = { ...prev };
         delete next[orderId];
         return next;
       });
+      setPaymentEventByLineId((prev) => ({ ...prev, [line.id]: "" }));
       void loadHistoryForOrder(orderId, true);
     } catch (e: any) {
       setError(e?.message || "failed to save line");
@@ -570,6 +592,7 @@ export default function FinanceMoneyPage() {
                                               prepayment: prev[line.id]?.prepayment ?? (line.prepayment == null ? "" : String(line.prepayment)),
                                               cost_price: prev[line.id]?.cost_price ?? (line.cost_price == null ? "" : String(line.cost_price)),
                                               is_paid: prev[line.id]?.is_paid ?? (line.is_paid ? "yes" : "no"),
+                                              payment_method: prev[line.id] ? prev[line.id].payment_method : line.payment_method,
                                             },
                                           }))
                                         }
@@ -586,6 +609,7 @@ export default function FinanceMoneyPage() {
                                               prepayment: e.target.value,
                                               cost_price: prev[line.id]?.cost_price ?? (line.cost_price == null ? "" : String(line.cost_price)),
                                               is_paid: prev[line.id]?.is_paid ?? (line.is_paid ? "yes" : "no"),
+                                              payment_method: prev[line.id] ? prev[line.id].payment_method : line.payment_method,
                                             },
                                           }))
                                         }
@@ -603,21 +627,36 @@ export default function FinanceMoneyPage() {
                                               prepayment: prev[line.id]?.prepayment ?? (line.prepayment == null ? "" : String(line.prepayment)),
                                               cost_price: e.target.value,
                                               is_paid: prev[line.id]?.is_paid ?? (line.is_paid ? "yes" : "no"),
+                                              payment_method: prev[line.id] ? prev[line.id].payment_method : line.payment_method,
                                             },
                                           }))
                                         }
                                         placeholder="Себестоимость"
                                       />
                                       <span>{line.currency}</span>
-                                      <span>
-                                        |{" "}
-                                        {line.payment_method
-                                          ? line.payment_method === "card"
-                                            ? "Оплата по карте"
-                                            : "Наличкой"
-                                          : "Не указан"}{" "}
-                                        |
-                                      </span>
+                                      <select
+                                        aria-label={`Способ оплаты: ${workTypeNameById[line.work_type_uuid] || "вид работы"}`}
+                                        className="h-9 rounded-lg border border-gray-300 px-2 text-sm dark:border-gray-700 dark:bg-gray-900"
+                                        value={lineDraftById[line.id] ? lineDraftById[line.id].payment_method ?? "" : line.payment_method ?? ""}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => {
+                                          const paymentMethod = e.target.value as OrderPaymentMethod | "";
+                                          setLineDraftById((prev) => ({
+                                            ...prev,
+                                            [line.id]: {
+                                              amount: prev[line.id]?.amount ?? String(line.amount),
+                                              prepayment: prev[line.id]?.prepayment ?? (line.prepayment == null ? "" : String(line.prepayment)),
+                                              cost_price: prev[line.id]?.cost_price ?? (line.cost_price == null ? "" : String(line.cost_price)),
+                                              is_paid: prev[line.id]?.is_paid ?? (line.is_paid ? "yes" : "no"),
+                                              payment_method: paymentMethod || null,
+                                            },
+                                          }));
+                                        }}
+                                      >
+                                        {line.payment_method === null && <option value="">Не указан</option>}
+                                        <option value="card">Безнал</option>
+                                        <option value="cash">Наличные</option>
+                                      </select>
                                       <select
                                         className="h-9 rounded-lg border border-gray-300 px-2 text-sm dark:border-gray-700 dark:bg-gray-900"
                                         value={lineDraftById[line.id]?.is_paid ?? (line.is_paid ? "yes" : "no")}
@@ -630,6 +669,7 @@ export default function FinanceMoneyPage() {
                                               prepayment: prev[line.id]?.prepayment ?? (line.prepayment == null ? "" : String(line.prepayment)),
                                               cost_price: prev[line.id]?.cost_price ?? (line.cost_price == null ? "" : String(line.cost_price)),
                                               is_paid: e.target.value === "yes" ? "yes" : "no",
+                                              payment_method: prev[line.id] ? prev[line.id].payment_method : line.payment_method,
                                             },
                                           }))
                                         }
@@ -637,6 +677,26 @@ export default function FinanceMoneyPage() {
                                         <option value="yes">Оплачен</option>
                                         <option value="no">Не оплачен</option>
                                       </select>
+                                      {line.is_paid &&
+                                      (lineDraftById[line.id]?.is_paid ?? "yes") === "yes" &&
+                                      Number(String(lineDraftById[line.id]?.amount ?? line.amount).replace(",", ".")) >
+                                        Number(line.amount) ? (
+                                        <select
+                                          className="h-9 rounded-lg border border-gray-300 px-2 text-sm dark:border-gray-700 dark:bg-gray-900"
+                                          value={paymentEventByLineId[line.id] || ""}
+                                          onClick={(e) => e.stopPropagation()}
+                                          onChange={(e) =>
+                                            setPaymentEventByLineId((prev) => ({
+                                              ...prev,
+                                              [line.id]: e.target.value as "" | "additional_payment" | "adjustment",
+                                            }))
+                                          }
+                                        >
+                                          <option value="">Выберите тип изменения</option>
+                                          <option value="additional_payment">Доплата — учесть в ЗП</option>
+                                          <option value="adjustment">Корректировка — не учитывать в ЗП</option>
+                                        </select>
+                                      ) : null}
                                       <button
                                         type="button"
                                         className="h-9 rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-700"
@@ -673,7 +733,8 @@ export default function FinanceMoneyPage() {
                                       {h.new_prepayment ?? "-"} | себестоимость: {h.old_cost_price ?? "-"} -&gt; {h.new_cost_price ?? "-"} |
                                       оплата:{" "}
                                       {h.old_is_paid === null ? "-" : h.old_is_paid ? "Оплачен" : "Не оплачен"} -&gt;{" "}
-                                      {h.new_is_paid === null ? "-" : h.new_is_paid ? "Оплачен" : "Не оплачен"} |{" "}
+                                      {h.new_is_paid === null ? "-" : h.new_is_paid ? "Оплачен" : "Не оплачен"} | способ оплаты: {" "}
+                                      {orderPaymentMethodLabel(h.old_payment_method)} -&gt; {orderPaymentMethodLabel(h.new_payment_method)} |{" "}
                                       {h.changed_by_name || "Неизвестно"}
                                     </div>
                                   ))}

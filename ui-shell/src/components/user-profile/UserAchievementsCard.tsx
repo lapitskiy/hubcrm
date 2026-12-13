@@ -14,7 +14,7 @@ export default function UserAchievementsCard() {
     const loadStats = async () => {
       try {
         const token = (window as any).__hubcrmAccessToken || "";
-        const headers = token ? { authorization: `Bearer ${token}` } : {};
+        const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
         const [socialResp, problemResp] = await Promise.all([
           fetch(`${base}/social/vk/reply-stats/me`, {
             cache: "no-store",

@@ -17,19 +17,25 @@ export type AdminUser = {
   full_name: string;
   phone: string;
   position: string;
+  min_salary: number;
+  salary_percent: number;
   enabled: boolean;
   roles: string[];
-};
+  };
 
-export type AdminUserForm = {
+  export type AdminUserForm = {
   firstName: string;
   lastName: string;
   email: string;
   phone: string;
   position: string;
+  minSalary: string;
+  salaryPercent: number;
   enabled: boolean;
   roles: string[];
-};
+  };
+
+  export const SALARY_PERCENT_OPTIONS = [30, 40, 50];
 
 export type AdminUserCreateResult = AdminUser & {
   temporary_password: string;
@@ -37,6 +43,8 @@ export type AdminUserCreateResult = AdminUser & {
 
 export type AdminUserCreateRequest = AdminUserForm & {
   sendEmail: boolean;
+  moduleNames?: string[];
+  accessRole?: string;
 };
 
 export type AdminUserPasswordResetRequest = {
@@ -58,9 +66,11 @@ export const EMPTY_ADMIN_USER_FORM: AdminUserForm = {
   email: "",
   phone: "",
   position: "",
+  minSalary: "0",
+  salaryPercent: 30,
   enabled: true,
   roles: [],
-};
+  };
 
 export function cloneForm(form: AdminUserForm): AdminUserForm {
   return {
@@ -76,6 +86,8 @@ export function userToForm(user: AdminUser): AdminUserForm {
     email: user.email,
     phone: user.phone || "",
     position: user.position || "",
+    minSalary: String(user.min_salary ?? 0),
+    salaryPercent: user.salary_percent ?? 30,
     enabled: user.enabled,
     roles: [...(user.roles || [])],
   };
@@ -86,12 +98,17 @@ export function toggleRole(roles: string[], roleName: string): string[] {
 }
 
 export function formToPayload(form: AdminUserForm) {
+  if (!/^\d+$/.test(form.minSalary) || !Number.isSafeInteger(Number(form.minSalary))) {
+    throw new Error("Минимальная зарплата должна быть целым неотрицательным числом.");
+  }
   return {
     first_name: form.firstName.trim(),
     last_name: form.lastName.trim(),
     email: form.email.trim().toLowerCase(),
     phone: form.phone.trim(),
     position: form.position.trim(),
+    min_salary: Number(form.minSalary),
+    salary_percent: form.salaryPercent,
     enabled: form.enabled,
     roles: [...form.roles].sort(),
   };
@@ -101,6 +118,8 @@ export function createRequestToPayload(form: AdminUserCreateRequest) {
   return {
     ...formToPayload(form),
     send_email: form.sendEmail,
+    module_names: [...(form.moduleNames || [])],
+    access_role: form.accessRole || "viewer",
   };
 }
 
@@ -138,7 +157,7 @@ async function authHeaders(forceRefresh = false): Promise<Record<string, string>
       // Keep empty token.
     }
   }
-  return token ? { authorization: `Bearer ${token}` } : {};
+  return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
 }
 
 export async function adminUsersFetch(path: string, init: RequestInit = {}): Promise<Response> {

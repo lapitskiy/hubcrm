@@ -71,7 +71,7 @@ export default function WarehousesListPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const load = async () => {
@@ -339,7 +339,13 @@ export default function WarehousesListPage() {
                         <Button size="sm" variant="outline" disabled={busy} onClick={onCancelEdit}>
                           Отмена
                         </Button>
-                        <Button size="sm" variant="danger" disabled={busy} onClick={() => void onDelete(w.id)}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="text-red-600 ring-red-300 hover:bg-red-50"
+                          disabled={busy}
+                          onClick={() => void onDelete(w.id)}
+                        >
                           Удалить
                         </Button>
                       </div>
@@ -364,7 +370,13 @@ export default function WarehousesListPage() {
                       <Button size="sm" variant="outline" disabled={busy} onClick={() => onStartEdit(w)}>
                         Редактировать
                       </Button>
-                      <Button size="sm" variant="danger" disabled={busy} onClick={() => void onDelete(w.id)}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="text-red-600 ring-red-300 hover:bg-red-50"
+                        disabled={busy}
+                        onClick={() => void onDelete(w.id)}
+                      >
                         Удалить
                       </Button>
                       </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import KeycloakGate from "@/components/auth/KeycloakGate";
-import CallbackReminderBanner from "@/components/orders/CallbackReminderBanner";
+import ProblemBlockModal from "@/components/orders/ProblemBlockModal";
 import AppHeader from "@/layout/AppHeader";
 import AppSidebar from "@/layout/AppSidebar";
 import Backdrop from "@/layout/Backdrop";
@@ -26,9 +26,9 @@ export default function AdminLayout({
           <AppHeader />
           {/* Page Content */}
           <div className="p-4 mx-auto max-w-(--breakpoint-2xl) md:p-6">{children}</div>
-          <CallbackReminderBanner />
         </div>
       </div>
+      <ProblemBlockModal />
     </KeycloakGate>
   );
 }

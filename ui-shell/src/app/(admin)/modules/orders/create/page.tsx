@@ -5,15 +5,18 @@ import Label from "@/components/form/Label";
 import Button from "@/components/ui/button/Button";
 import { Dropdown } from "@/components/ui/dropdown/Dropdown";
 import { DropdownItem } from "@/components/ui/dropdown/DropdownItem";
-import { ChevronDownIcon, PlusIcon } from "@/icons/index";
+import { ChevronDownIcon } from "@/icons/index";
 import { getGatewayBaseUrl } from "@/lib/gateway";
+import { isOrderPaymentMethodReady, orderPaymentMethodLabel, shouldShowOrderPaymentMethod } from "@/lib/orderPaymentMethod";
 import { getKeycloak } from "@/lib/keycloak";
+import { autoPrintOrder, resolveScenarioFormId } from "@/lib/printForm";
 import { useRouter } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 type ServiceCategory = {
   id: string;
   name: string;
+  requires_jewelry_metrics: boolean;
 };
 
 type ServiceCategoryAccessSummary = {
@@ -61,6 +64,12 @@ type WarehouseOption = {
   name: string;
 };
 
+type RecommendedPriceRow = {
+  work_type_id: string;
+  work_type_name: string;
+  recommended_price: number | null;
+};
+
 type WorkTypeRow = {
   key: number;
   selectedId: string;
@@ -69,6 +78,23 @@ type WorkTypeRow = {
   options: WorkType[];
   open: boolean;
 };
+
+function InfoHint({ text }: { text: string }) {
+  return (
+    <div className="group relative inline-flex">
+      <span
+        tabIndex={0}
+        aria-label={text}
+        className="inline-flex h-11 w-11 cursor-help items-center justify-center rounded-lg border border-gray-300 text-sm font-semibold text-gray-600 dark:border-gray-700 dark:text-gray-300"
+      >
+        ?
+      </span>
+      <div className="pointer-events-none absolute left-1/2 top-full z-30 mt-2 w-60 -translate-x-1/2 rounded-lg bg-gray-900 px-3 py-2 text-xs leading-snug text-white opacity-0 shadow-theme-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+        {text}
+      </div>
+    </div>
+  );
+}
 
 function getToken(): string {
   const raw = (window as any).__hubcrmAccessToken;
@@ -86,6 +112,11 @@ const orderKinds = [
 const paidOptions = [
   { id: "yes", label: "Да" },
   { id: "no", label: "Нет" },
+] as const;
+
+const paymentMethodOptions = [
+  { id: "cash", label: "Нал" },
+  { id: "card", label: "Безнал" },
 ] as const;
 
 const defaultContactConfig: ContactStepConfig = {
@@ -147,7 +178,10 @@ export default function OrdersCreatePage() {
   const [serviceObjectQuery, setServiceObjectQuery] = useState("");
   const [serviceObjectLabel, setServiceObjectLabel] = useState("");
   const [serviceObjectOptionsOpen, setServiceObjectOptionsOpen] = useState(false);
+  const [recommendedPrices, setRecommendedPrices] = useState<RecommendedPriceRow[]>([]);
   const [serialModel, setSerialModel] = useState("");
+  const [weight, setWeight] = useState("");
+  const [ugar, setUgar] = useState("");
   const [contactsStepOpen, setContactsStepOpen] = useState(false);
   const [contactsBusy, setContactsBusy] = useState(false);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
@@ -161,7 +195,6 @@ export default function OrdersCreatePage() {
   const [warehouseOptions, setWarehouseOptions] = useState<WarehouseOption[]>([]);
   const [createBusy, setCreateBusy] = useState(false);
   const [createSuccess, setCreateSuccess] = useState<string | null>(null);
-  const [receiptIssued, setReceiptIssued] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
 
@@ -191,7 +224,7 @@ export default function OrdersCreatePage() {
         // Keep empty token; API will return 401 and show a clear error.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadCategories = async () => {
@@ -252,6 +285,21 @@ export default function OrdersCreatePage() {
     setServiceObjects((await resp.json()) as ServiceObject[]);
   };
 
+  const loadRecommendedPrices = async (selectedCategoryId: string, selectedServiceObjectId: string) => {
+    const url = new URL(`${base}/orders/settings/recommended-prices`);
+    url.searchParams.set("service_category_id", selectedCategoryId);
+    url.searchParams.set("service_object_id", selectedServiceObjectId);
+    const resp = await fetch(url.toString(), {
+      cache: "no-store",
+      headers: await authHeaders(),
+    });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`load recommended prices failed: ${resp.status} ${body}`);
+    }
+    setRecommendedPrices((await resp.json()) as RecommendedPriceRow[]);
+  };
+
   const resetWorkTypeRows = () => {
     setWorkTypeRows([{ key: 1, selectedId: "", query: "", label: "", options: [], open: false }]);
     setNextWorkTypeKey(2);
@@ -288,6 +336,21 @@ export default function OrdersCreatePage() {
   }, []);
 
   useEffect(() => {
+    if (!categoryId || !serviceObjectId) {
+      setRecommendedPrices([]);
+      return;
+    }
+    (async () => {
+      try {
+        await loadRecommendedPrices(categoryId, serviceObjectId);
+      } catch (e: any) {
+        setError(e?.message || "failed to load recommended prices");
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categoryId, serviceObjectId]);
+
+  useEffect(() => {
     if (!orderKind) return;
     if (categoryId) return;
     if (categories.length === 1) {
@@ -305,6 +368,8 @@ export default function OrdersCreatePage() {
     setServiceObjectLabel("");
     setServiceObjectOptionsOpen(false);
     setSerialModel("");
+    setWeight("");
+    setUgar("");
     setServiceObjects([]);
     setContactsStepOpen(false);
     setContacts([]);
@@ -314,7 +379,6 @@ export default function OrdersCreatePage() {
     setRelatedModuleIndex(0);
     setModuleFieldValues({});
     setContactHasNoPhone(false);
-    setReceiptIssued(false);
     closeDropdown();
   };
 
@@ -326,6 +390,8 @@ export default function OrdersCreatePage() {
     setServiceObjectLabel("");
     setServiceObjectOptionsOpen(false);
     setSerialModel("");
+    setWeight("");
+    setUgar("");
     setServiceObjects([]);
     setContactsStepOpen(false);
     setContacts([]);
@@ -339,6 +405,7 @@ export default function OrdersCreatePage() {
   };
 
   const hasNoCategoryAccess = orderKind && categories.length === 0 && categoryAccessSummary.total_count > 0;
+  const requiresJewelryMetrics = !!categories.find((c) => c.id === categoryId)?.requires_jewelry_metrics;
 
   const onSelectWorkType = (rowKey: number, item: WorkType) => {
     const alreadySelected = workTypeRows.some((r) => r.key !== rowKey && r.selectedId === item.id);
@@ -482,6 +549,10 @@ export default function OrdersCreatePage() {
     }
   };
 
+  const recommendedPriceByWorkTypeId = useMemo(
+    () => Object.fromEntries(recommendedPrices.map((r) => [r.work_type_id, r.recommended_price])),
+    [recommendedPrices]
+  );
   const selectedWorkTypeLabels = workTypeRows.filter((row) => row.selectedId).map((row) => row.label);
   const selectedWorkTypes = workTypeRows
     .filter((row) => row.selectedId)
@@ -491,6 +562,7 @@ export default function OrdersCreatePage() {
   const currentPhoneValue = currentModuleValues.phone || "+7";
   const isPricingByWorkTypesReady = (values: Record<string, any>) => {
     if (!values.is_paid) return false;
+    if (!isOrderPaymentMethodReady(values.is_paid, selectedWorkTypes.map((wt) => values[`prepayment:${wt.id}`]), values.payment_method)) return false;
     return selectedWorkTypes.some((wt) => String(values[`amount:${wt.id}`] || "").trim().length > 0);
   };
   const canGoNextRelatedModule =
@@ -571,6 +643,7 @@ export default function OrdersCreatePage() {
         initialValues[cfg.moduleName] = {};
         if (cfg.pricingByWorkTypes) {
           initialValues[cfg.moduleName]["is_paid"] = "";
+          initialValues[cfg.moduleName]["payment_method"] = "";
           for (const wt of selectedWorkTypes) {
             initialValues[cfg.moduleName][`amount:${wt.id}`] = "";
             initialValues[cfg.moduleName][`prepayment:${wt.id}`] = "";
@@ -632,6 +705,7 @@ export default function OrdersCreatePage() {
 
   const canCreateOrder = () => {
     if (!orderKind || !categoryId || !serviceObjectId || !hasSelectedWorkTypes) return false;
+    if (requiresJewelryMetrics && !weight.trim()) return false;
     if (!contactsStepOpen) return false;
     if (hasNextRelatedModule) return false;
     for (const cfg of relatedModuleConfigs) {
@@ -703,16 +777,37 @@ export default function OrdersCreatePage() {
       const warehouseCfg = relatedModuleConfigs.find((cfg) => cfg.warehouseByAccess);
       const warehouseId = warehouseCfg ? moduleFieldValues[warehouseCfg.moduleName]?.warehouse_id || "" : "";
 
+      if (requiresJewelryMetrics && !weight.trim()) {
+        throw new Error("Для этой категории укажите вес");
+      }
+      const weightNum = weight.trim() ? Number(weight.trim().replace(",", ".")) : null;
+      if (weight.trim() && !Number.isFinite(weightNum)) {
+        throw new Error("Вес указан неверно");
+      }
+      const ugarNum = ugar.trim() ? Number(ugar.trim().replace(",", ".")) : null;
+      if (ugar.trim() && !Number.isFinite(ugarNum)) {
+        throw new Error("Угар указан неверно");
+      }
+
+      const relatedModulesForOrder = Object.fromEntries(relatedModuleConfigs.map((cfg) => {
+        const values = moduleFieldValues[cfg.moduleName] || {};
+        const hasPayment = shouldShowOrderPaymentMethod(values.is_paid, selectedWorkTypes.map((wt) => values[`prepayment:${wt.id}`]));
+        return [cfg.moduleName, cfg.pricingByWorkTypes && !hasPayment ? { ...values, payment_method: "" } : values];
+      }));
       const orderPayload = {
         order_kind: orderKind,
         service_category_id: categoryId || null,
         service_object_id: serviceObjectId || null,
         serial_model: serialModel || "",
+        weight: weightNum,
+        ugar: ugarNum,
         work_type_ids: selectedWorkTypes.map((x) => x.id),
         warehouse_id: warehouseId || null,
         contact_uuid: contactUuid || null,
-        related_modules: moduleFieldValues,
-        receipt_issued: receiptIssued,
+        related_modules: relatedModulesForOrder,
+        // Чекбокс "Квитанция выдана" убран из UI — мастер подтверждает выдачу квитанции
+        // самим фактом создания заказа (см. текст над кнопкой "Создать").
+        receipt_issued: true,
       };
 
       const createOrderResp = await fetch(`${base}/orders/orders`, {
@@ -761,7 +856,9 @@ export default function OrdersCreatePage() {
                 amount: amountNum,
                 prepayment: prepaymentNum,
                 cost_price: costPriceNum,
-                payment_method: null,
+                payment_method: shouldShowOrderPaymentMethod(financeValues.is_paid, [prepaymentRaw])
+                  ? financeValues.payment_method
+                  : null,
                 is_paid: isPaid,
               }),
             });
@@ -771,6 +868,15 @@ export default function OrdersCreatePage() {
             }
           }
         }
+      }
+
+      try {
+        const scenarioFormId = await resolveScenarioFormId(await authHeaders(), "orders.on_create");
+        if (scenarioFormId) {
+          await autoPrintOrder(await authHeaders(), scenarioFormId, orderUuid);
+        }
+      } catch (printErr: any) {
+        window.alert(`Автопечать заказа не выполнена: ${printErr?.message || printErr}`);
       }
 
       router.push(`/modules/orders/list?open_order_id=${encodeURIComponent(orderUuid)}`);
@@ -1028,16 +1134,7 @@ export default function OrdersCreatePage() {
                       </div>
                     )}
                     </div>
-                    <a
-                      href="/modules/orders/settings/service-object"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-white/10"
-                      title="Добавить объект ремонта"
-                      aria-label="Добавить объект ремонта"
-                    >
-                      <PlusIcon className="h-4 w-4" />
-                    </a>
+                    <InfoHint text="Добавить новый объект ремонта можно в меню Заказы → Настройки → Объект ремонта/услуги" />
                   </div>
                 </div>
                 <div className="w-[250px] max-w-full">
@@ -1054,6 +1151,30 @@ export default function OrdersCreatePage() {
                     className="w-[250px]"
                   />
                 </div>
+                {requiresJewelryMetrics && (
+                  <div className="flex gap-4">
+                    <div className="w-[250px] max-w-full">
+                      <Label>Вес, г *</Label>
+                      <Input
+                        name="order-weight"
+                        value={weight}
+                        onChange={(e: any) => setWeight(e.target.value)}
+                        placeholder="Например: 5.2"
+                        className="w-[250px]"
+                      />
+                    </div>
+                    <div className="w-[250px] max-w-full">
+                      <Label>Угар, г</Label>
+                      <Input
+                        name="order-ugar"
+                        value={ugar}
+                        onChange={(e: any) => setUgar(e.target.value)}
+                        placeholder="Например: 0.3"
+                        className="w-[250px]"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1090,22 +1211,21 @@ export default function OrdersCreatePage() {
                             </button>
                           ) : null}
                         </div>
-                        <a
-                          href="/modules/orders/settings/work-types"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-white/10"
-                          title="Добавить вид работы"
-                          aria-label="Добавить вид работы"
-                        >
-                          <PlusIcon className="h-4 w-4" />
-                        </a>
+                        <InfoHint text="Добавить новый вид работы можно в меню Заказы → Настройки → Виды работ" />
                         {workTypeRows.length > 1 && (
                           <Button size="sm" variant="outline" onClick={() => onRemoveWorkTypeRow(row.key)}>
                             -
                           </Button>
                         )}
                       </div>
+                      {row.selectedId && (
+                        <div className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                          Рекомендованная цена:{" "}
+                          {recommendedPriceByWorkTypeId[row.selectedId] != null
+                            ? `${recommendedPriceByWorkTypeId[row.selectedId]} ₽`
+                            : "не задана"}
+                        </div>
+                      )}
                       {row.open && (
                         <div className="absolute z-20 mt-1 w-full rounded-lg border border-gray-200 bg-white shadow-theme-lg dark:border-gray-800 dark:bg-gray-900 max-h-56 overflow-auto">
                           {!visibleOptions.length ? (
@@ -1170,8 +1290,16 @@ export default function OrdersCreatePage() {
                             </span>
                           </div>
                         ))}
-                      </div>
-                    ) : cfg.warehouseByAccess ? (
+                        {shouldShowOrderPaymentMethod(values.is_paid, selectedWorkTypes.map((wt) => values[`prepayment:${wt.id}`])) && (
+                          <div className="text-sm">
+                            <span className="text-gray-500 dark:text-gray-400">Способ оплаты: </span>
+                            <span className="text-gray-800 dark:text-white/90">
+                              {orderPaymentMethodLabel(values.payment_method)}
+                            </span>
+                          </div>
+                        )}
+                        </div>
+                        ) : cfg.warehouseByAccess ? (
                       <div className="text-sm">
                         <span className="text-gray-500 dark:text-gray-400">Склад: </span>
                         <span className="text-gray-800 dark:text-white/90">
@@ -1250,11 +1378,42 @@ export default function OrdersCreatePage() {
                               placeholder="Себестоимость"
                               className="w-[250px]"
                             />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {!currentModuleValues.is_paid ? (
+                            </div>
+                            ))}
+                            {shouldShowOrderPaymentMethod(currentModuleValues.is_paid, selectedWorkTypes.map((wt) => currentModuleValues[`prepayment:${wt.id}`])) && (
+                            <div>
+                              <Label>Способ оплаты</Label>
+                              <ul className="mt-2 inline-flex overflow-hidden rounded-lg border border-gray-300 text-sm font-medium text-gray-800 dark:border-gray-700 dark:text-white/90">
+                                {paymentMethodOptions.map((opt, index) => (
+                                  <li
+                                    key={opt.id}
+                                    className={`w-[125px] ${index > 0 ? "border-l border-gray-300 dark:border-gray-700" : ""}`}
+                                  >
+                                    <label
+                                      htmlFor={`finance-payment-method-${contactConfig.moduleName}-${opt.id}`}
+                                      className={`flex cursor-pointer items-center px-3 py-3 ${
+                                        currentModuleValues.payment_method === opt.id ? "bg-brand-50 dark:bg-brand-500/10" : ""
+                                      }`}
+                                    >
+                                      <input
+                                        id={`finance-payment-method-${contactConfig.moduleName}-${opt.id}`}
+                                        type="radio"
+                                        name={`finance-payment-method-${contactConfig.moduleName}`}
+                                        value={opt.id}
+                                        checked={currentModuleValues.payment_method === opt.id}
+                                        onChange={(e) => onChangeModuleField("payment_method", e.target.value)}
+                                        className="h-4 w-4 border border-gray-300 text-brand-500 focus:ring-2 focus:ring-brand-300 dark:border-gray-700 dark:bg-gray-900"
+                                      />
+                                      <span className="ml-2 select-none">{opt.label}</span>
+                                    </label>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                            )}
+                            </div>
+                            )}
+                            {!currentModuleValues.is_paid ? (
                       <div className="text-sm text-gray-500 dark:text-gray-400">
                         Сначала выберите, оплачен заказ или нет.
                       </div>
@@ -1391,17 +1550,12 @@ export default function OrdersCreatePage() {
                     </Button>
                   </div>
                 )}
-                {!hasNextRelatedModule && (
+                {!hasNextRelatedModule && canGoNextRelatedModule && (
                   <div className="mt-4">
-                    <label className="mb-3 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-                      <input
-                        type="checkbox"
-                        checked={receiptIssued}
-                        onChange={(e) => setReceiptIssued(e.target.checked)}
-                        className="h-4 w-4 rounded border border-gray-300 text-brand-500 focus:ring-2 focus:ring-brand-300 dark:border-gray-700 dark:bg-gray-900"
-                      />
-                      Квитанция выдана
-                    </label>
+                    <div className="mb-3 text-sm text-gray-500 dark:text-gray-400">
+                      Нажимая «Создать», мастер подтверждает, что квитанция клиенту выдана. Если квитанция
+                      не выдана — необходимо указать причину в комментарии к заказу и сообщить руководству.
+                    </div>
                     <Button size="sm" disabled={createBusy || !canCreateOrder()} onClick={onCreateOrder}>
                       Создать
                     </Button>

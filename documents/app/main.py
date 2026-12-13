@@ -69,6 +69,15 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS print_scenario_bindings (
+                  scenario_key TEXT PRIMARY KEY,
+                  form_id UUID NOT NULL REFERENCES print_forms(id) ON DELETE CASCADE,
+                  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS print_variable_defs (
                   module_name TEXT NOT NULL,
                   var_key TEXT NOT NULL,
@@ -111,6 +120,8 @@ def init_db() -> None:
                   ('orders', 'service_category_name', 'Категория услуг'),
                   ('orders', 'service_object_name', 'Объект ремонта/услуги'),
                   ('orders', 'serial_model', 'Серийный/Модель'),
+                  ('orders', 'weight', 'Вес, г'),
+                  ('orders', 'ugar', 'Угар, г'),
                   ('orders', 'work_types', 'Виды работ (список)'),
                   ('orders', 'user_name', 'Имя пользователя (мастера)'),
                   ('orders', 'user_login', 'Логин пользователя (мастера)'),

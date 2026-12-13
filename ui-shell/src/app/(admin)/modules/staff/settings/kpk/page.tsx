@@ -65,7 +65,7 @@ export default function StaffCompanyCodeSettingsPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadTree = useCallback(async () => {
@@ -356,7 +356,7 @@ export default function StaffCompanyCodeSettingsPage() {
               <Label>Номер главы</Label>
               <Input
                 type="number"
-                min={1}
+                min="1"
                 value={newChapterNo}
                 onChange={(e: any) => setNewChapterNo(e.target.value)}
                 placeholder="Например: 1"
@@ -397,7 +397,7 @@ export default function StaffCompanyCodeSettingsPage() {
               <Label>Номер статьи</Label>
               <Input
                 type="number"
-                min={1}
+                min="1"
                 value={newArticleNo}
                 onChange={(e: any) => setNewArticleNo(e.target.value)}
                 placeholder="Например: 2"
@@ -463,7 +463,7 @@ export default function StaffCompanyCodeSettingsPage() {
               <Label>Номер пункта</Label>
               <Input
                 type="number"
-                min={1}
+                min="1"
                 value={newPointNo}
                 onChange={(e: any) => setNewPointNo(e.target.value)}
                 placeholder="Например: 1"
@@ -494,7 +494,7 @@ export default function StaffCompanyCodeSettingsPage() {
                       <div className="grid w-full gap-3 md:grid-cols-3">
                         <div>
                           <Label>Номер</Label>
-                          <Input type="number" min={1} value={editChapterNo} onChange={(e: any) => setEditChapterNo(e.target.value)} />
+                          <Input type="number" min="1" value={editChapterNo} onChange={(e: any) => setEditChapterNo(e.target.value)} />
                         </div>
                         <div className="md:col-span-2">
                           <Label>Название</Label>
@@ -549,7 +549,7 @@ export default function StaffCompanyCodeSettingsPage() {
                             <div className="grid w-full gap-3 md:grid-cols-3">
                               <div>
                                 <Label>Номер статьи</Label>
-                                <Input type="number" min={1} value={editArticleNo} onChange={(e: any) => setEditArticleNo(e.target.value)} />
+                                <Input type="number" min="1" value={editArticleNo} onChange={(e: any) => setEditArticleNo(e.target.value)} />
                               </div>
                               <div className="md:col-span-2">
                                 <Label>Название</Label>
@@ -603,7 +603,7 @@ export default function StaffCompanyCodeSettingsPage() {
                                 <div className="grid gap-3 md:grid-cols-3">
                                   <div>
                                     <Label>Номер</Label>
-                                    <Input type="number" min={1} value={editPointNo} onChange={(e: any) => setEditPointNo(e.target.value)} />
+                                    <Input type="number" min="1" value={editPointNo} onChange={(e: any) => setEditPointNo(e.target.value)} />
                                   </div>
                                   <div className="md:col-span-2">
                                     <Label>Текст</Label>

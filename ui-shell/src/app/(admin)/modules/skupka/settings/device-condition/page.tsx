@@ -49,7 +49,7 @@ export default function SkupkaSettingsDeviceConditionPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadCategories = async () => {
@@ -181,10 +181,13 @@ export default function SkupkaSettingsDeviceConditionPage() {
   };
 
   const persistOrder = async (ordered: DeviceConditionItem[]) => {
+    if (!filterCategoryId) {
+      throw new Error("выберите категорию для изменения порядка");
+    }
     const resp = await fetch(`${base}/skupka/settings/device-conditions/reorder`, {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ ids: ordered.map((item) => item.id) }),
+      body: JSON.stringify({ category_id: filterCategoryId, ids: ordered.map((item) => item.id) }),
     });
     if (!resp.ok) {
       const body = await resp.text().catch(() => "");
@@ -193,7 +196,7 @@ export default function SkupkaSettingsDeviceConditionPage() {
   };
 
   const onDropTo = async (targetId: string) => {
-    if (!draggingId || draggingId === targetId) return;
+    if (!filterCategoryId || !draggingId || draggingId === targetId) return;
     const fromIndex = items.findIndex((item) => item.id === draggingId);
     const toIndex = items.findIndex((item) => item.id === targetId);
     if (fromIndex < 0 || toIndex < 0) return;
@@ -256,7 +259,9 @@ export default function SkupkaSettingsDeviceConditionPage() {
             </select>
           </div>
         </div>
-        <div className="text-xs text-gray-500 dark:text-gray-400 mb-3">Перетащите строку мышью, чтобы изменить порядок вывода.</div>
+        <div className="text-xs text-gray-500 dark:text-gray-400 mb-3">
+          Выберите категорию и перетащите строку мышью, чтобы изменить порядок вывода.
+        </div>
         {error ? <div className="text-sm text-red-600 mb-4">Ошибка: {error}</div> : null}
         {!items.length ? (
           <div className="text-sm text-gray-500 dark:text-gray-400">Список пуст.</div>
@@ -265,11 +270,17 @@ export default function SkupkaSettingsDeviceConditionPage() {
             {items.map((item) => (
               <li
                 key={item.id}
-                draggable
-                onDragStart={() => setDraggingId(item.id)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => void onDropTo(item.id)}
-                className="flex items-center gap-3 justify-between rounded-lg border border-gray-100 dark:border-gray-800 px-3 py-2 cursor-move"
+                draggable={!!filterCategoryId}
+                onDragStart={() => {
+                  if (filterCategoryId) setDraggingId(item.id);
+                }}
+                onDragOver={(e) => {
+                  if (filterCategoryId) e.preventDefault();
+                }}
+                onDrop={() => {
+                  if (filterCategoryId) void onDropTo(item.id);
+                }}
+                className={`flex items-center gap-3 justify-between rounded-lg border border-gray-100 dark:border-gray-800 px-3 py-2 ${filterCategoryId ? "cursor-move" : "cursor-default"}`}
               >
                 {editingId === item.id ? (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 w-full">

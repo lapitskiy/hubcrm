@@ -17,9 +17,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import DatePicker from "@/components/form/date-picker";
 import Button from "@/components/ui/button/Button";
-import { ChevronDownIcon } from "@/icons/index";
-import { Dropdown } from "@/components/ui/dropdown/Dropdown";
-import { DropdownItem } from "@/components/ui/dropdown/DropdownItem";
 import {
   Table,
   TableBody,
@@ -49,9 +46,20 @@ type BuybackDeal = {
   created_by_uuid?: string;
   comment: string;
   created_at: string;
-};
+  sale_amount?: number | null;
+  sold_at?: string | null;
+  };
 
-type BuybackFinanceLine = {
+  type BuybackFeedItem = {
+  id: string;
+  kind: "comment" | "sold" | string;
+  comment: string;
+  created_by_uuid?: string | null;
+  created_by_name: string;
+  created_at: string;
+  };
+
+  type BuybackFinanceLine = {
   id: string;
   deal_uuid: string;
   amount: number;
@@ -60,20 +68,12 @@ type BuybackFinanceLine = {
   updated_at: string;
 };
 
-type PrintFormListItem = {
-  id: string;
-  title: string;
-  category_id?: string | null;
-  category_name?: string;
-  page_width_mm: number;
-  page_height_mm: number;
-  page_margin_mm: number;
-  page_auto_height: boolean;
-  page_offset_x_mm?: number | null;
-  page_offset_y_mm?: number | null;
-  page_rotation_deg?: number | null;
+type ScenarioBinding = {
+  scenario_key: string;
+  label: string;
+  form_id: string | null;
+  form_title: string;
   qz_enabled: boolean;
-  updated_at: string;
 };
 
 type WarehouseOption = {
@@ -170,12 +170,20 @@ export default function SkupkaListPage() {
   const [error, setError] = useState<string | null>(null);
   const [openDealId, setOpenDealId] = useState<string | null>(null);
   const [creatorOptions, setCreatorOptions] = useState<CreatorOption[]>([]);
-  const [printForms, setPrintForms] = useState<PrintFormListItem[]>([]);
-  const [printFormsError, setPrintFormsError] = useState<string>("");
-  const [printFormsLoading, setPrintFormsLoading] = useState(false);
-  const [printDropdownDealId, setPrintDropdownDealId] = useState<string | null>(null);
+  const [printBindings, setPrintBindings] = useState<ScenarioBinding[]>([]);
+  const [printBindingsError, setPrintBindingsError] = useState<string>("");
   const [, setQzBusyDealId] = useState<string | null>(null);
   const [lineByDealId, setLineByDealId] = useState<Record<string, BuybackFinanceLine>>({});
+  const [commentDraft, setCommentDraft] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [commentError, setCommentError] = useState<string>("");
+  const [feedByDealId, setFeedByDealId] = useState<Record<string, BuybackFeedItem[]>>({});
+  const [soldDealId, setSoldDealId] = useState<string | null>(null);
+  const [soldAmountDraft, setSoldAmountDraft] = useState("");
+  const [soldWarehouseId, setSoldWarehouseId] = useState("");
+  const [soldPaymentMethod, setSoldPaymentMethod] = useState<"cashbox" | "online_transfer">("cashbox");
+  const [soldBusy, setSoldBusy] = useState(false);
+  const [soldError, setSoldError] = useState<string>("");
   const [warehouseNameById, setWarehouseNameById] = useState<Record<string, string>>({});
   const [draftFilters, setDraftFilters] = useState<ListFilters>({
     realization_status: "",
@@ -194,7 +202,106 @@ export default function SkupkaListPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
+  };
+
+  const loadFeed = async (dealId: string) => {
+    const resp = await fetch(`${base}/skupka/deals/${encodeURIComponent(dealId)}/feed?limit=200`, {
+      cache: "no-store",
+      headers: authHeaders(),
+    });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`load feed failed: ${resp.status} ${body}`);
+    }
+    const feed = (await resp.json()) as BuybackFeedItem[];
+    setFeedByDealId((prev) => ({ ...prev, [dealId]: feed }));
+  };
+
+  const openCommentPanel = (dealId: string) => {
+    setCommentError("");
+    setCommentDraft("");
+    setOpenDealId(dealId);
+    loadFeed(dealId).catch((e: any) => setCommentError(e?.message || "failed to load feed"));
+  };
+
+  const onSubmitComment = async (dealId: string) => {
+    const text = commentDraft.trim();
+    if (!text) {
+      setCommentError("Введите комментарий");
+      return;
+    }
+    setCommentBusy(true);
+    setCommentError("");
+    try {
+      const resp = await fetch(`${base}/skupka/deals/${encodeURIComponent(dealId)}/comments`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ comment: text }),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`save comment failed: ${resp.status} ${body}`);
+      }
+      setCommentDraft("");
+      await loadFeed(dealId);
+    } catch (e: any) {
+      setCommentError(e?.message || "save comment failed");
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  const openSoldModal = (deal: BuybackDeal) => {
+    setSoldError("");
+    setSoldAmountDraft(String(deal.offered_amount ?? ""));
+    setSoldWarehouseId(String(deal.warehouse_id || ""));
+    setSoldPaymentMethod("cashbox");
+    setSoldDealId(deal.id);
+  };
+
+  const onSubmitSold = async () => {
+    if (!soldDealId) return;
+    const deal = items.find((item) => item.id === soldDealId);
+    const amount = Number(String(soldAmountDraft).replace(",", "."));
+    if (!deal) return;
+    if (!Number.isFinite(amount) || amount < 0) {
+      setSoldError("Укажите корректную цену продажи");
+      return;
+    }
+    if (!soldWarehouseId) {
+      setSoldError("Выберите склад");
+      return;
+    }
+    setSoldBusy(true);
+    setSoldError("");
+    try {
+      const resp = await fetch(`${base}/skupka/deals/${encodeURIComponent(soldDealId)}/sold`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          sale_amount: amount,
+          warehouse_id: soldWarehouseId,
+          payment_method: soldPaymentMethod,
+        }),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`mark sold failed: ${resp.status} ${body}`);
+      }
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === soldDealId
+            ? { ...item, realization_status: "Реализован", sale_amount: amount, sold_at: new Date().toISOString() }
+            : item
+        )
+      );
+      setSoldDealId(null);
+    } catch (e: any) {
+      setSoldError(e?.message || "mark sold failed");
+    } finally {
+      setSoldBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -224,22 +331,19 @@ export default function SkupkaListPage() {
 
   useEffect(() => {
     (async () => {
-      setPrintFormsLoading(true);
-      setPrintFormsError("");
+      setPrintBindingsError("");
       try {
-        const resp = await fetch(`${base}/documents/print/forms?limit=500`, {
+        const resp = await fetch(`${base}/documents/print/scenario-bindings`, {
           cache: "no-store",
           headers: authHeaders(),
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
-          throw new Error(`print forms failed: ${resp.status} ${body}`);
+          throw new Error(`scenario bindings failed: ${resp.status} ${body}`);
         }
-        setPrintForms((await resp.json()) as PrintFormListItem[]);
+        setPrintBindings((await resp.json()) as ScenarioBinding[]);
       } catch (e: any) {
-        setPrintFormsError(e?.message || "failed to load print forms");
-      } finally {
-        setPrintFormsLoading(false);
+        setPrintBindingsError(e?.message || "failed to load scenario bindings");
       }
     })();
   }, [base]);
@@ -336,14 +440,13 @@ export default function SkupkaListPage() {
     }
   };
 
-  const onPrintWithForm = async (deal: BuybackDeal, form: PrintFormListItem) => {
+  const onPrintWithForm = async (deal: BuybackDeal, formId: string, qzEnabled: boolean) => {
     setError(null);
-    setPrintDropdownDealId(null);
-    if (form.qz_enabled) {
+    if (qzEnabled) {
       setQzBusyDealId(deal.id);
       try {
         const formResp = await fetchWithRetry(
-          `${base}/documents/print/forms/${encodeURIComponent(form.id)}?_cb=${Date.now()}`,
+          `${base}/documents/print/forms/${encodeURIComponent(formId)}?_cb=${Date.now()}`,
           {
             cache: "no-store",
             headers: authHeaders(),
@@ -420,7 +523,7 @@ export default function SkupkaListPage() {
       w.document.close();
 
       const formResp = await fetchWithRetry(
-        `${base}/documents/print/forms/${encodeURIComponent(form.id)}?_cb=${Date.now()}`,
+        `${base}/documents/print/forms/${encodeURIComponent(formId)}?_cb=${Date.now()}`,
         {
           cache: "no-store",
           headers: authHeaders(),
@@ -606,7 +709,10 @@ export default function SkupkaListPage() {
                     <TableCell isHeader className="px-5 py-3 font-medium text-gray-500 text-start text-theme-xs dark:text-gray-400">
                       Сумма
                     </TableCell>
-                  </TableRow>
+                    <TableCell isHeader className="px-5 py-3 font-medium text-gray-500 text-end text-theme-xs dark:text-gray-400">
+                      Действия
+                    </TableCell>
+                    </TableRow>
                 </TableHeader>
                 <TableBody className="divide-y divide-gray-100 dark:divide-white/[0.05]">
                   {filteredItems.map((item) => (
@@ -630,10 +736,29 @@ export default function SkupkaListPage() {
                         <td className="px-5 py-4 text-start text-theme-sm text-gray-700 dark:text-gray-300">
                           {item.offered_amount} {item.currency}
                         </td>
-                      </tr>
+                        <td className="px-5 py-4 text-end text-theme-sm">
+                          <div className="flex justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => openCommentPanel(item.id)}
+                              className="inline-flex h-8 items-center rounded-lg border border-gray-200 px-3 text-xs text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+                            >
+                              Комментарий
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openSoldModal(item)}
+                              disabled={item.realization_status === "Реализован"}
+                              className="inline-flex h-8 items-center rounded-lg border border-green-300 px-3 text-xs text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-green-700 dark:text-green-400 dark:hover:bg-green-900/20"
+                            >
+                              Продано
+                            </button>
+                          </div>
+                        </td>
+                        </tr>
                       {openDealId === item.id ? (
                         <tr>
-                          <td className="px-5 py-4 text-start text-theme-sm text-gray-700 dark:text-gray-300" colSpan={5}>
+                          <td className="px-5 py-4 text-start text-theme-sm text-gray-700 dark:text-gray-300" colSpan={6}>
                             <div className="space-y-2">
                               <div>Название: {item.title || "-"}</div>
                               <div>Тип сделки: {dealTypeLabel(item.deal_type)}</div>
@@ -646,63 +771,58 @@ export default function SkupkaListPage() {
                               <div>Клиент: {item.client_name || "-"}{item.client_phone ? ` | ${item.client_phone}` : ""}</div>
                               {item.comment ? <div>Комментарий: {item.comment}</div> : null}
                               <div className="pt-2 border-t border-gray-200 dark:border-gray-800">
+                                <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Комментарии</div>
+                                <textarea
+                                  className="w-full rounded-lg border border-gray-300 p-2 text-sm dark:border-gray-700 dark:bg-gray-900"
+                                  rows={2}
+                                  value={commentDraft}
+                                  onChange={(e) => setCommentDraft(e.target.value)}
+                                  placeholder="Введите комментарий"
+                                />
+                                {commentError ? <div className="mt-2 text-sm text-red-600">Ошибка: {commentError}</div> : null}
+                                <div className="mt-2 flex justify-end">
+                                  <Button onClick={() => void onSubmitComment(item.id)} disabled={commentBusy}>Добавить</Button>
+                                </div>
+                                <div className="mt-3 max-h-64 space-y-2 overflow-y-auto">
+                                  {(feedByDealId[item.id] || []).length === 0 ? (
+                                    <div className="text-sm text-gray-500 dark:text-gray-400">Записей пока нет</div>
+                                  ) : (
+                                    (feedByDealId[item.id] || []).map((entry) => (
+                                      <div key={entry.id} className="rounded-lg bg-gray-50 p-2 text-sm dark:bg-white/[0.04]">
+                                        <div className="text-xs text-gray-500 dark:text-gray-400">
+                                          {formatDateTime(entry.created_at)} · {entry.created_by_name || "—"}{entry.kind === "sold" ? " · Продано" : ""}
+                                        </div>
+                                        <div className="whitespace-pre-wrap text-gray-800 dark:text-gray-200">{entry.comment}</div>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              </div>
+                              <div className="pt-2 border-t border-gray-200 dark:border-gray-800">
                                 <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Печать</div>
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <div className="relative inline-block">
-                                    <button
-                                      className="dropdown-toggle inline-flex items-center gap-2 rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:bg-white/[0.06]"
-                                      onClick={() => setPrintDropdownDealId((prev) => (prev === item.id ? null : item.id))}
-                                    >
-                                      Выбрать форму
-                                      <ChevronDownIcon className="w-4 h-4" />
-                                    </button>
-                                    <Dropdown
-                                      isOpen={printDropdownDealId === item.id}
-                                      onClose={() => setPrintDropdownDealId(null)}
-                                      className="left-0 right-auto w-72 p-2"
-                                    >
-                                      {printFormsLoading ? (
-                                        <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Загрузка...</div>
-                                      ) : printFormsError ? (
-                                        <div className="px-4 py-2 text-sm text-red-600">Ошибка: {printFormsError}</div>
-                                      ) : !printForms.length ? (
-                                        <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Форм нет.</div>
-                                      ) : (
-                                        <div className="max-h-96 overflow-auto">
-                                          {Object.entries(
-                                            printForms.reduce<Record<string, PrintFormListItem[]>>((acc, f) => {
-                                              const k = String(f.category_name || "").trim() || "Без категории";
-                                              (acc[k] ||= []).push(f);
-                                              return acc;
-                                            }, {})
-                                          )
-                                            .sort(([a], [b]) => a.localeCompare(b))
-                                            .map(([catName, forms]) => (
-                                              <div key={catName} className="mb-2">
-                                                <div className="px-4 py-1 text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                                                  {catName}
-                                                </div>
-                                                {forms.map((f) => (
-                                                  <DropdownItem
-                                                    key={f.id}
-                                                    onClick={() => void onPrintWithForm(item, f)}
-                                                    className="flex w-full items-center justify-between gap-2 rounded-lg text-left font-normal text-gray-600 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-300 dark:hover:bg-white/5 dark:hover:text-gray-100"
-                                                    onItemClick={() => setPrintDropdownDealId(null)}
-                                                  >
-                                                    <span>{f.title}</span>
-                                                    {f.qz_enabled && (
-                                                      <span className="rounded-full border border-brand-200 bg-brand-50 px-2 py-0.5 text-xs text-brand-700 dark:border-brand-900/40 dark:bg-brand-900/20 dark:text-brand-300">
-                                                        QZ
-                                                      </span>
-                                                    )}
-                                                  </DropdownItem>
-                                                ))}
-                                              </div>
-                                            ))}
+                                  {printBindingsError ? (
+                                    <div className="text-sm text-red-600">Ошибка: {printBindingsError}</div>
+                                  ) : (
+                                    <>
+                                      {printBindings
+                                        .filter((b) => b.scenario_key.startsWith("skupka.list.") && b.form_id)
+                                        .map((b) => (
+                                          <button
+                                            key={b.scenario_key}
+                                            className="inline-flex items-center gap-2 rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:bg-white/[0.06]"
+                                            onClick={() => void onPrintWithForm(item, b.form_id as string, b.qz_enabled)}
+                                          >
+                                            {b.form_title}
+                                          </button>
+                                        ))}
+                                      {!printBindings.some((b) => b.scenario_key.startsWith("skupka.list.") && b.form_id) && (
+                                        <div className="text-sm text-gray-500 dark:text-gray-400">
+                                          Формы не назначены. Настройте в «Печать» → список форм.
                                         </div>
                                       )}
-                                    </Dropdown>
-                                  </div>
+                                    </>
+                                  )}
                                   <button
                                     type="button"
                                     className="inline-flex items-center rounded-lg border border-dashed border-gray-300 px-3 py-1.5 text-sm font-mono text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-white/[0.06]"
@@ -720,11 +840,56 @@ export default function SkupkaListPage() {
                     </React.Fragment>
                   ))}
                 </TableBody>
-              </Table>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
+                </Table>
+                </div>
+                </div>
+                )}
+                </div>
+
+                {soldDealId ? (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => setSoldDealId(null)}>
+                <div className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl dark:bg-gray-900" onClick={(e) => e.stopPropagation()}>
+                <div className="mb-3 text-lg font-semibold text-gray-800 dark:text-white/90">Продажа</div>
+                <div className="mb-2 text-sm text-gray-500 dark:text-gray-400">
+                Себестоимость (цена входа): {items.find((i) => i.id === soldDealId)?.offered_amount ?? "-"}
+                </div>
+                <label className="mb-1 block text-xs text-gray-500 dark:text-gray-400">Цена продажи</label>
+                <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="mb-3 h-10 w-full rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-700 dark:bg-gray-900"
+                value={soldAmountDraft}
+                onChange={(e) => setSoldAmountDraft(e.target.value)}
+                />
+                <label className="mb-1 block text-xs text-gray-500 dark:text-gray-400">Склад (приход в отчёт)</label>
+                <select
+                className="mb-3 h-10 w-full rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-700 dark:bg-gray-900"
+                value={soldWarehouseId}
+                onChange={(e) => setSoldWarehouseId(e.target.value)}
+                >
+                <option value="">Выберите склад</option>
+                {Object.entries(warehouseNameById).map(([id, name]) => (
+                <option key={id} value={id}>{name}</option>
+                ))}
+                </select>
+                <label className="mb-1 block text-xs text-gray-500 dark:text-gray-400">Способ оплаты</label>
+                <select
+                className="mb-3 h-10 w-full rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-700 dark:bg-gray-900"
+                value={soldPaymentMethod}
+                onChange={(e) => setSoldPaymentMethod(e.target.value as "cashbox" | "online_transfer")}
+                >
+                <option value="cashbox">Наличные (касса)</option>
+                <option value="online_transfer">Безнал</option>
+                </select>
+                {soldError ? <div className="mb-2 text-sm text-red-600">Ошибка: {soldError}</div> : null}
+                <div className="flex justify-end gap-2">
+                <Button variant="outline" onClick={() => setSoldDealId(null)}>Отмена</Button>
+                <Button onClick={() => void onSubmitSold()} disabled={soldBusy}>Подтвердить продажу</Button>
+                </div>
+                </div>
+                </div>
+                ) : null}
+                </div>
+                );
+                }

@@ -46,7 +46,7 @@ export default function OrdersSettingsServiceObjectPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const parseJwtPayload = (token: string): any => {

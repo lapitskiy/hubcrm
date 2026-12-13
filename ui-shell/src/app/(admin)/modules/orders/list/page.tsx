@@ -1,6 +1,7 @@
 "use client";
 
 import { getGatewayBaseUrl } from "@/lib/gateway";
+import { orderPaymentMethodLabel, orderPaymentMethodsForPrint } from "@/lib/orderPaymentMethod";
 import { connectQzTray, qzPrintRaw, qzPrintRawHex } from "@/lib/qzTray";
 import {
   QZ_DEFAULT_PRINTER_NAME,
@@ -18,9 +19,6 @@ import { useSearchParams } from "next/navigation";
 import Button from "@/components/ui/button/Button";
 import DatePicker from "@/components/form/date-picker";
 import Radio from "@/components/form/input/Radio";
-import { ChevronDownIcon } from "@/icons/index";
-import { Dropdown } from "@/components/ui/dropdown/Dropdown";
-import { DropdownItem } from "@/components/ui/dropdown/DropdownItem";
 import { Modal } from "@/components/ui/modal";
 import {
   Table,
@@ -41,12 +39,16 @@ type OrderItem = {
   service_category_id: string | null;
   service_object_id: string | null;
   serial_model: string;
+  weight?: number | null;
+  ugar?: number | null;
   work_type_ids: string[];
   warehouse_id: string | null;
   contact_uuid: string | null;
   related_modules?: Record<string, Record<string, string>>;
+  created_by_uuid?: string | null;
   created_at: string;
   active_callback_date?: string | null;
+  handed_to_admin?: boolean;
 };
 
 type OrdersPage = {
@@ -66,6 +68,14 @@ type FinanceLine = {
   currency: string;
   payment_method: "card" | "cash" | null;
   is_paid: boolean;
+};
+
+type FinanceStatus = {
+  order_uuid: string;
+  has_lines: boolean;
+  is_paid: boolean;
+  total_amount: number;
+  can_issue: boolean;
 };
 
 type StatusOption = {
@@ -99,20 +109,12 @@ type UserLite = {
   full_name: string;
 };
 
-type PrintFormListItem = {
-  id: string;
-  title: string;
-  category_id?: string | null;
-  category_name?: string;
-  page_width_mm: number;
-  page_height_mm: number;
-  page_margin_mm: number;
-  page_auto_height: boolean;
-  page_offset_x_mm?: number | null;
-  page_offset_y_mm?: number | null;
-  page_rotation_deg?: number | null;
+type ScenarioBinding = {
+  scenario_key: string;
+  label: string;
+  form_id: string | null;
+  form_title: string;
   qz_enabled: boolean;
-  updated_at: string;
 };
 
 type WarehouseInfo = {
@@ -282,6 +284,19 @@ function orderKindLabel(kind: string): string {
   return "Не указан";
 }
 
+function issuedDisplayStatusForOrderKind(kind: string): string {
+  return kind === "onsite" ? "Выдано на месте" : "Выдано";
+}
+
+function normalizeDisplayStatusForOrderKind(kind: string, displayStatus: string): string {
+  if (kind === "onsite" && displayStatus === "Выдано") return "Выдано на месте";
+  return displayStatus;
+}
+
+function isIssuedDisplayStatus(displayStatus: string): boolean {
+  return displayStatus === "Выдано" || displayStatus === "Выдано на месте";
+}
+
 function formatOrderDateAndTime(value: string): { date: string; time: string } {
   const d = new Date(value);
   const date = d.toLocaleDateString("ru-RU");
@@ -318,7 +333,7 @@ export default function OrdersListPage() {
   const base = useMemo(() => getGatewayBaseUrl(), []);
   const cameraVideoRef = React.useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = React.useRef<MediaStream | null>(null);
-  const cameraToastTimerRef = React.useRef<ReturnType<typeof window.setTimeout> | null>(null);
+  const cameraToastTimerRef = React.useRef<number | null>(null);
   const searchParams = useSearchParams();
   const initialSearch = String(searchParams.get("search") || "").trim();
   const initialOpenOrderId = String(searchParams.get("open_order_id") || "").trim();
@@ -331,12 +346,16 @@ export default function OrdersListPage() {
   const [pageSize, setPageSize] = useState(20);
   const [loading, setLoading] = useState(false);
   const [financeByOrder, setFinanceByOrder] = useState<Record<string, FinanceLine[]>>({});
+  const [financePaidByOrder, setFinancePaidByOrder] = useState<Record<string, boolean>>({});
+  const [financeCanIssueByOrder, setFinanceCanIssueByOrder] = useState<Record<string, boolean>>({});
   const [financeLoadingByOrder, setFinanceLoadingByOrder] = useState<Record<string, boolean>>({});
+  const [financeStatusLoadingByOrder, setFinanceStatusLoadingByOrder] = useState<Record<string, boolean>>({});
   const [financeErrorByOrder, setFinanceErrorByOrder] = useState<Record<string, string>>({});
   const [warehouseOptions, setWarehouseOptions] = useState<WarehouseOption[]>([]);
   const [warehouseNameById, setWarehouseNameById] = useState<Record<string, string>>({});
   const [warehouseById, setWarehouseById] = useState<Record<string, WarehouseInfo>>({});
   const [categoryNameById, setCategoryNameById] = useState<Record<string, string>>({});
+  const [categoryJewelryMetricsById, setCategoryJewelryMetricsById] = useState<Record<string, boolean>>({});
   const [serviceObjectOptions, setServiceObjectOptions] = useState<ServiceObjectOption[]>([]);
   const [serviceObjectNameById, setServiceObjectNameById] = useState<Record<string, string>>({});
   const [workTypeNameById, setWorkTypeNameById] = useState<Record<string, string>>({});
@@ -357,10 +376,8 @@ export default function OrdersListPage() {
   const [creatorByOrder, setCreatorByOrder] = useState<Record<string, CreatorInfo | null>>({});
   const [creatorLoadingByOrder, setCreatorLoadingByOrder] = useState<Record<string, boolean>>({});
   const [creatorErrorByOrder, setCreatorErrorByOrder] = useState<Record<string, string>>({});
-  const [printForms, setPrintForms] = useState<PrintFormListItem[]>([]);
-  const [printFormsError, setPrintFormsError] = useState<string>("");
-  const [printFormsLoading, setPrintFormsLoading] = useState(false);
-  const [printDropdownOrderId, setPrintDropdownOrderId] = useState<string | null>(null);
+  const [printBindings, setPrintBindings] = useState<ScenarioBinding[]>([]);
+  const [printBindingsError, setPrintBindingsError] = useState<string>("");
   const [isSuperadmin, setIsSuperadmin] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [creatorFilterQuery, setCreatorFilterQuery] = useState("");
@@ -425,6 +442,19 @@ export default function OrdersListPage() {
     created_to: "",
   });
   const [pendingOpenOrderId, setPendingOpenOrderId] = useState(initialOpenOrderId);
+
+  // Next.js делает soft-navigation при переходе по меню на тот же путь без query —
+  // searchParams меняется, но useState с initial*-значениями не перечитывается. Синхронизируем явно,
+  // иначе старый order_ids/open_order_id/search из прошлой ссылки остаётся навсегда.
+  useEffect(() => {
+    const urlOrderIds = String(searchParams.get("order_ids") || "").trim();
+    const urlOpenOrderId = String(searchParams.get("open_order_id") || "").trim();
+    const urlSearch = String(searchParams.get("search") || "").trim();
+    setPendingOpenOrderId(urlOpenOrderId);
+    setDraftFilters((prev) => ({ ...prev, order_ids: urlOrderIds, search: urlSearch }));
+    setAppliedFilters((prev) => ({ ...prev, order_ids: urlOrderIds, search: urlSearch }));
+  }, [searchParams]);
+
   const [serviceObjectFilterQuery, setServiceObjectFilterQuery] = useState("");
   const [serviceObjectFilterOpen, setServiceObjectFilterOpen] = useState(false);
   const [workTypeFilterQuery, setWorkTypeFilterQuery] = useState("");
@@ -455,7 +485,7 @@ export default function OrdersListPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const parseJwtPayload = (token: string): any => {
@@ -571,19 +601,16 @@ export default function OrdersListPage() {
 
   useEffect(() => {
     (async () => {
-      setPrintFormsLoading(true);
-      setPrintFormsError("");
+      setPrintBindingsError("");
       try {
-        const resp = await fetch(`${base}/documents/print/forms?limit=500`, { cache: "no-store", headers: authHeaders() });
+        const resp = await fetch(`${base}/documents/print/scenario-bindings`, { cache: "no-store", headers: authHeaders() });
         if (!resp.ok) {
           const body = await resp.text().catch(() => "");
-          throw new Error(`print forms failed: ${resp.status} ${body}`);
+          throw new Error(`scenario bindings failed: ${resp.status} ${body}`);
         }
-        setPrintForms((await resp.json()) as PrintFormListItem[]);
+        setPrintBindings((await resp.json()) as ScenarioBinding[]);
       } catch (e: any) {
-        setPrintFormsError(e?.message || "failed to load print forms");
-      } finally {
-        setPrintFormsLoading(false);
+        setPrintBindingsError(e?.message || "failed to load scenario bindings");
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -946,7 +973,7 @@ export default function OrdersListPage() {
       kind: "issue",
       id: entry.id,
       issue_kind: entry.issue_kind,
-      title: entry.issue_kind === "return" ? "Возврат" : entry.issue_kind === "problem" ? "Проблема" : "Выдано",
+      title: entry.issue_kind === "return" ? "Возврат" : entry.issue_kind === "problem" ? "Внимание" : "Выдано",
       reason: entry.reason,
       created_at: entry.created_at,
       created_by_name: entry.created_by_name,
@@ -1247,9 +1274,10 @@ export default function OrdersListPage() {
       }
       const updatedOrder = (await resp.json()) as OrderItem;
       setItems((prev) => prev.map((it) => (it.id === orderId ? { ...it, ...updatedOrder } : it)));
+      const savedDisplayStatus = updatedOrder.display_status || nextDisplayStatus;
       setStatusHistoryByOrder((prev) => ({
         ...prev,
-        [orderId]: [{ status: nextDisplayStatus, changed_at: new Date().toISOString() }, ...(prev[orderId] || [])],
+        [orderId]: [{ status: savedDisplayStatus, changed_at: new Date().toISOString() }, ...(prev[orderId] || [])],
       }));
       setConfirmIssuedByOrder((prev) => ({ ...prev, [orderId]: false }));
       setIssueDraftKindByOrder((prev) => ({ ...prev, [orderId]: undefined }));
@@ -1284,11 +1312,37 @@ export default function OrdersListPage() {
       setItems((prev) => prev.map((it) => (it.id === orderId ? { ...it, ...updatedOrder } : it)));
       setStatusHistoryByOrder((prev) => ({
         ...prev,
-        [orderId]: [{ status: "Проблема снята", changed_at: new Date().toISOString() }, ...(prev[orderId] || [])],
+        [orderId]: [{ status: "Отметка снята", changed_at: new Date().toISOString() }, ...(prev[orderId] || [])],
       }));
       setConfirmClearProblemByOrder((prev) => ({ ...prev, [orderId]: false }));
     } catch (e: any) {
       setIssueHistoryErrorByOrder((prev) => ({ ...prev, [orderId]: e?.message || "failed to clear problem" }));
+    } finally {
+      setIssueSavingByOrder((prev) => ({ ...prev, [orderId]: false }));
+    }
+  };
+
+  const onHandToAdmin = async (orderId: string) => {
+    setIssueSavingByOrder((prev) => ({ ...prev, [orderId]: true }));
+    setIssueHistoryErrorByOrder((prev) => ({ ...prev, [orderId]: "" }));
+    try {
+      const resp = await fetch(`${base}/orders/orders/${encodeURIComponent(orderId)}/hand-to-admin`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`order hand to admin failed: ${resp.status} ${body}`);
+      }
+      const updatedOrder = (await resp.json()) as OrderItem;
+      setItems((prev) => prev.map((it) => (it.id === orderId ? { ...it, ...updatedOrder } : it)));
+      setStatusHistoryByOrder((prev) => ({
+        ...prev,
+        [orderId]: [{ status: "Проблема передана админу", changed_at: new Date().toISOString() }, ...(prev[orderId] || [])],
+      }));
+      setConfirmClearProblemByOrder((prev) => ({ ...prev, [orderId]: false }));
+    } catch (e: any) {
+      setIssueHistoryErrorByOrder((prev) => ({ ...prev, [orderId]: e?.message || "failed to hand problem to admin" }));
     } finally {
       setIssueSavingByOrder((prev) => ({ ...prev, [orderId]: false }));
     }
@@ -1325,6 +1379,10 @@ export default function OrdersListPage() {
       }
       const lines = (await resp.json()) as FinanceLine[];
       setFinanceByOrder((prev) => ({ ...prev, [orderId]: lines || [] }));
+      setFinancePaidByOrder((prev) => ({
+        ...prev,
+        [orderId]: (lines || []).length > 0 && (lines || []).every((line) => !!line.is_paid),
+      }));
     } catch (e: any) {
       setFinanceErrorByOrder((prev) => ({ ...prev, [orderId]: e?.message || "failed to load finance lines" }));
     } finally {
@@ -1332,12 +1390,49 @@ export default function OrdersListPage() {
     }
   };
 
-  useEffect(() => {
-    for (const order of items) {
-      if (!financeByOrder[order.id] && !financeLoadingByOrder[order.id]) {
-        void loadFinanceLines(order.id);
+  const loadFinanceStatuses = async (orderIds: string[], force = false) => {
+    const ids = orderIds.filter(
+      (id) => id && !financeStatusLoadingByOrder[id] && (force || financePaidByOrder[id] === undefined)
+    );
+    if (!ids.length) return;
+    setFinanceStatusLoadingByOrder((prev) => {
+      const next = { ...prev };
+      for (const id of ids) next[id] = true;
+      return next;
+    });
+    try {
+      const resp = await fetch(`${base}/finance/finance/orders/statuses?order_ids=${encodeURIComponent(ids.join(","))}`, {
+        cache: "no-store",
+        headers: authHeaders(),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`finance statuses failed: ${resp.status} ${body}`);
       }
+      const statuses = (await resp.json()) as FinanceStatus[];
+      setFinancePaidByOrder((prev) => {
+        const next = { ...prev };
+        for (const status of statuses || []) next[status.order_uuid] = !!status.is_paid;
+        return next;
+      });
+      setFinanceCanIssueByOrder((prev) => {
+        const next = { ...prev };
+        for (const status of statuses || []) next[status.order_uuid] = !!status.can_issue;
+        return next;
+      });
+    } catch (e: any) {
+      setError(e?.message || "failed to load finance statuses");
+    } finally {
+      setFinanceStatusLoadingByOrder((prev) => {
+        const next = { ...prev };
+        for (const id of ids) next[id] = false;
+        return next;
+      });
     }
+  };
+
+  useEffect(() => {
+    void loadFinanceStatuses(items.map((order) => order.id));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items]);
 
@@ -1372,8 +1467,12 @@ export default function OrdersListPage() {
 
   const isOrderPaid = (orderId: string): boolean => {
     const lines = financeByOrder[orderId] || [];
-    if (!lines.length) return false;
+    if (!lines.length) return !!financePaidByOrder[orderId];
     return lines.every((line) => !!line.is_paid);
+  };
+
+  const isOrderIssuable = (orderId: string): boolean => {
+    return financeCanIssueByOrder[orderId] !== false;
   };
 
   const loadContactInfo = async (orderId: string, contactId: string) => {
@@ -1442,16 +1541,15 @@ export default function OrdersListPage() {
     }
   };
 
-  const onPrintWithForm = async (order: OrderItem, formBrief: PrintFormListItem) => {
+  const onPrintWithForm = async (order: OrderItem, formId: string, qzEnabled: boolean) => {
     setError(null);
-    setPrintDropdownOrderId(null);
     let w: Window | null = null;
     try {
-      if (formBrief.qz_enabled) {
+      if (qzEnabled) {
         await connectQzTray();
       }
       const [formResp, financeResp, contactResp, creatorResp] = await Promise.all([
-        fetchWithRetry(`${base}/documents/print/forms/${encodeURIComponent(formBrief.id)}?_cb=${Date.now()}`, { cache: "no-store", headers: authHeaders() }),
+        fetchWithRetry(`${base}/documents/print/forms/${encodeURIComponent(formId)}?_cb=${Date.now()}`, { cache: "no-store", headers: authHeaders() }),
         fetchWithRetry(`${base}/finance/finance/orders/${encodeURIComponent(order.id)}/lines`, { cache: "no-store", headers: authHeaders() }),
         order.contact_uuid
           ? fetchWithRetry(`${base}/contacts/contacts/${encodeURIComponent(order.contact_uuid)}`, {
@@ -1496,7 +1594,7 @@ export default function OrdersListPage() {
 
       const workTypesText =
         (order.work_type_ids || []).map((id) => workTypeNameById[id] || id).join(", ") || "-";
-      const paymentMethod = financeLines?.[0]?.payment_method ? (financeLines[0].payment_method === "card" ? "Оплата по карте" : "Наличкой") : "";
+      const paymentMethod = orderPaymentMethodsForPrint(financeLines);
       const isPaid = financeLines?.some((x) => x.is_paid) ? "Да" : "Нет";
       const totalAmount = (financeLines || []).reduce((sum, x) => sum + Number(x.amount || 0), 0);
       const linesText = (financeLines || [])
@@ -1523,6 +1621,8 @@ export default function OrdersListPage() {
         service_category_name: String(categoryNameById[order.service_category_id || ""] || "-"),
         service_object_name: String(serviceObjectNameById[order.service_object_id || ""] || "-"),
         serial_model: String(order.serial_model || ""),
+        weight: order.weight != null ? String(order.weight) : "",
+        ugar: order.ugar != null ? String(order.ugar) : "",
         work_types: workTypesText,
         warehouse_name: String(warehouseNameById[order.warehouse_id || ""] || "-"),
         warehouse_address: String(warehouseById[order.warehouse_id || ""]?.address || "-"),
@@ -1541,7 +1641,7 @@ export default function OrdersListPage() {
         lines_text: linesTextHtml,
       };
 
-      if (Boolean(form?.qz_enabled ?? formBrief.qz_enabled)) {
+      if (Boolean(form?.qz_enabled ?? qzEnabled)) {
         const tpl = String(form?.content_html || "").trim();
         if (!tpl) throw new Error("QZ: в форме пустое тело печати.");
         const qzCtx = Object.fromEntries(Object.entries(ctx).map(([key, value]) => [key, tsplEscapeText(value, 200)]));
@@ -1592,8 +1692,9 @@ export default function OrdersListPage() {
       } catch {
         // ignore
       }
-      w.focus();
-      setTimeout(() => w.print(), 300);
+      const printWindow = w;
+      printWindow.focus();
+      setTimeout(() => printWindow.print(), 300);
     } catch (e: any) {
       setError(e?.message || "print failed");
       if (w) {
@@ -1697,10 +1798,19 @@ export default function OrdersListPage() {
           fetch(`${base}/orders/settings/work-types?limit=500`, { cache: "no-store", headers: authHeaders() }),
         ]);
         if (catResp.ok) {
-          const rows = (await catResp.json()) as Array<{ id: string; name: string }>;
+          const rows = (await catResp.json()) as Array<{
+            id: string;
+            name: string;
+            requires_jewelry_metrics?: boolean;
+          }>;
           const next: Record<string, string> = {};
-          for (const row of rows || []) next[row.id] = row.name;
+          const nextJewelry: Record<string, boolean> = {};
+          for (const row of rows || []) {
+            next[row.id] = row.name;
+            nextJewelry[row.id] = !!row.requires_jewelry_metrics;
+          }
           setCategoryNameById(next);
+          setCategoryJewelryMetricsById(nextJewelry);
         }
         if (objResp.ok) {
           const rows = (await objResp.json()) as Array<{ id: string; name: string; service_category_id: string }>;
@@ -1941,15 +2051,20 @@ export default function OrdersListPage() {
                 <TableBody className="divide-y divide-gray-100 dark:divide-white/[0.05]">
                   {items.map((order, index) => {
                     const isOpen = openOrderId === order.id;
-                    const issueKind = order.issue_kind || null;
-                    const displayStatus = String(order.display_status || "").trim() || (issueKind === "issued" ? "Выдано" : "");
+                    const issueKind = order.handed_to_admin && !isAdmin ? null : order.issue_kind || null;
+                    const displayStatus = normalizeDisplayStatusForOrderKind(
+                      order.order_kind,
+                      String(order.display_status || "").trim() ||
+                        (issueKind === "issued" ? issuedDisplayStatusForOrderKind(order.order_kind) : "")
+                    );
                     const hasProblemMark = issueKind === "return" || issueKind === "problem";
-                    const isIssued = displayStatus === "Выдано";
+                    const isIssued = isIssuedDisplayStatus(displayStatus);
                     const shouldShowInternalStatus = !!order.status_selected_manually;
                     const confirmIssued = !!confirmIssuedByOrder[order.id];
                     const confirmClearProblem = !!confirmClearProblemByOrder[order.id];
                     const canClearProblem = isAdmin;
                     const canClearIssue = issueKind === "return" || (issueKind === "problem" && canClearProblem);
+                    const canHandToAdmin = issueKind === "problem" && !isAdmin;
                     const hasActiveCallback = !!order.active_callback_date;
                     const callbackNeedDate = !!callbackNeedDateByOrder[order.id];
                     const showCallbackActions = hasActiveCallback && !callbackNeedDate;
@@ -1982,7 +2097,7 @@ export default function OrdersListPage() {
                             {displayStatus && (
                               <span
                                 className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                                  displayStatus === "Выполнено" || displayStatus === "Выдано"
+                                  displayStatus === "Выполнено" || isIssuedDisplayStatus(displayStatus)
                                     ? "bg-green-100 text-green-700 dark:bg-green-500/15 dark:text-green-300"
                                     : "bg-blue-100 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
                                 }`}
@@ -1992,7 +2107,7 @@ export default function OrdersListPage() {
                             )}
                             {hasProblemMark && (
                               <span className="inline-flex items-center rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-medium text-red-700 dark:bg-red-500/15 dark:text-red-300">
-                                Проблемы
+                                Внимание
                               </span>
                             )}
                             {shouldShowInternalStatus && (
@@ -2013,7 +2128,9 @@ export default function OrdersListPage() {
                           {orderKindLabel(order.order_kind)} {formatOrderDateAndTime(order.created_at).time})
                         </td>
                         <td className="px-5 py-4 text-start text-theme-sm">
-                          {financeLoadingByOrder[order.id] && !financeByOrder[order.id] ? (
+                          {(financeLoadingByOrder[order.id] && !financeByOrder[order.id]) ||
+                          financeStatusLoadingByOrder[order.id] ||
+                          (financePaidByOrder[order.id] === undefined && !financeByOrder[order.id]) ? (
                             <span className="text-gray-500 dark:text-gray-400">...</span>
                           ) : isOrderPaid(order.id) ? (
                             <span className="inline-flex items-center gap-1 text-green-600 dark:text-green-400">
@@ -2030,7 +2147,7 @@ export default function OrdersListPage() {
                       </tr>
                       {isOpen && (
                         <tr
-                          className={`border-b-4 border-gray-300 dark:border-gray-600 ${
+                          className={`border-y-4 border-brand-500 dark:border-brand-400 ${
                             hasProblemMark ? "bg-red-50 dark:bg-red-500/10" : orderToneClass
                           }`}
                         >
@@ -2039,6 +2156,31 @@ export default function OrdersListPage() {
                             colSpan={4}
                           >
                             <div className="space-y-3">
+                              <div className="pb-2 border-b border-gray-200 dark:border-gray-800">
+                                <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Печать</div>
+                                {printBindingsError ? (
+                                  <div className="text-sm text-red-600">Ошибка: {printBindingsError}</div>
+                                ) : (
+                                  <div className="flex flex-wrap gap-2">
+                                    {printBindings
+                                      .filter((b) => b.scenario_key.startsWith("orders.list.") && b.form_id)
+                                      .map((b) => (
+                                        <button
+                                          key={b.scenario_key}
+                                          className="inline-flex items-center gap-2 rounded-lg border border-brand-200 bg-white px-3 py-1.5 text-sm font-medium text-brand-700 shadow-sm hover:border-brand-300 hover:bg-brand-50/60 dark:border-brand-900/50 dark:bg-gray-900 dark:text-brand-300 dark:hover:bg-brand-500/10"
+                                          onClick={() => void onPrintWithForm(order, b.form_id as string, b.qz_enabled)}
+                                        >
+                                          {b.form_title}
+                                        </button>
+                                      ))}
+                                    {!printBindings.some((b) => b.scenario_key.startsWith("orders.list.") && b.form_id) && (
+                                      <div className="text-sm text-gray-500 dark:text-gray-400">
+                                        Формы не назначены. Настройте в «Печать» → список форм.
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
                               <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">Основные данные</div>
                               <div className="flex items-center gap-2">
                                 <span>Дополнительный статус:</span>
@@ -2064,6 +2206,11 @@ export default function OrdersListPage() {
                                 Категория услуги:{" "}
                                 {categoryNameById[order.service_category_id || ""] || "-"}
                               </div>
+                              {categoryJewelryMetricsById[order.service_category_id || ""] ? (
+                                <div>
+                                  Вес: {order.weight ?? "-"} г | Угар: {order.ugar ?? "-"} г
+                                </div>
+                              ) : null}
                               <div className="flex flex-wrap items-center gap-2">
                                 <span>
                                   Объект ремонта: {serviceObjectNameById[order.service_object_id || ""] || "-"}
@@ -2219,75 +2366,12 @@ export default function OrdersListPage() {
                                       {workTypeNameById[line.work_type_uuid] || line.work_type_uuid} | {line.amount} {line.currency} | предоплата:{" "}
                                       {line.prepayment ?? "-"} {line.prepayment != null ? line.currency : ""} | себестоимость: {line.cost_price ?? "-"}{" "}
                                       {line.cost_price != null ? line.currency : ""} |{" "}
-                                      {line.payment_method
-                                        ? line.payment_method === "card"
-                                          ? "Оплата по карте"
-                                          : "Наличкой"
-                                        : "Не указан"} |{" "}
+                                      {orderPaymentMethodLabel(line.payment_method)} |{" "}
                                       {line.is_paid ? "Оплачен" : "Не оплачен"}
                                     </div>
                                   ))}
                                 </div>
                               )}
-
-                              <div className="pt-2 border-t border-gray-200 dark:border-gray-800">
-                                <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Печать</div>
-                                <div className="relative inline-block">
-                                  <button
-                                    className="dropdown-toggle inline-flex items-center gap-2 rounded-lg border border-brand-200 bg-white px-3 py-1.5 text-sm font-medium text-brand-700 shadow-sm hover:border-brand-300 hover:bg-brand-50/60 dark:border-brand-900/50 dark:bg-gray-900 dark:text-brand-300 dark:hover:bg-brand-500/10"
-                                    onClick={() => setPrintDropdownOrderId((prev) => (prev === order.id ? null : order.id))}
-                                  >
-                                    Выбрать форму
-                                    <ChevronDownIcon className="w-4 h-4" />
-                                  </button>
-                                  <Dropdown
-                                    isOpen={printDropdownOrderId === order.id}
-                                    onClose={() => setPrintDropdownOrderId(null)}
-                                    className="left-0 right-auto w-72 p-2"
-                                  >
-                                    {printFormsLoading ? (
-                                      <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Загрузка...</div>
-                                    ) : printFormsError ? (
-                                      <div className="px-4 py-2 text-sm text-red-600">Ошибка: {printFormsError}</div>
-                                    ) : !printForms.length ? (
-                                      <div className="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">Форм нет.</div>
-                                    ) : (
-                                      <div className="max-h-96 overflow-auto">
-                                        {Object.entries(
-                                          printForms.reduce<Record<string, PrintFormListItem[]>>((acc, f) => {
-                                            const k = String(f.category_name || "").trim() || "Без категории";
-                                            (acc[k] ||= []).push(f);
-                                            return acc;
-                                          }, {})
-                                        )
-                                          .sort(([a], [b]) => a.localeCompare(b))
-                                          .map(([catName, forms]) => (
-                                            <div key={catName} className="mb-2">
-                                              <div className="px-4 py-1 text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                                                {catName}
-                                              </div>
-                                              {forms.map((f) => (
-                                                <DropdownItem
-                                                  key={f.id}
-                                                  onClick={() => void onPrintWithForm(order, f)}
-                                                  className="flex w-full items-center justify-between gap-2 rounded-lg text-left font-normal text-gray-600 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-300 dark:hover:bg-white/5 dark:hover:text-gray-100"
-                                                  onItemClick={() => setPrintDropdownOrderId(null)}
-                                                >
-                                                  <span>{f.title}</span>
-                                                  {f.qz_enabled && (
-                                                    <span className="rounded-full border border-brand-200 bg-brand-50 px-2 py-0.5 text-xs text-brand-700 dark:border-brand-900/40 dark:bg-brand-900/20 dark:text-brand-300">
-                                                      QZ
-                                                    </span>
-                                                  )}
-                                                </DropdownItem>
-                                              ))}
-                                            </div>
-                                          ))}
-                                      </div>
-                                    )}
-                                  </Dropdown>
-                                </div>
-                              </div>
 
                               <div className="pt-2 border-t border-gray-200 dark:border-gray-800 space-y-3">
                                 <div className="flex justify-end gap-2">
@@ -2309,6 +2393,7 @@ export default function OrdersListPage() {
                                       onCancelComment(order.id);
                                       setConfirmIssuedByOrder((prev) => ({ ...prev, [order.id]: true }));
                                       setConfirmClearProblemByOrder((prev) => ({ ...prev, [order.id]: false }));
+                                      void loadFinanceStatuses([order.id], true);
                                     }}
                                     className={`rounded-lg border px-3 py-1.5 text-sm ${
                                       isIssued
@@ -2373,7 +2458,7 @@ export default function OrdersListPage() {
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setConfirmIssuedByOrder((prev) => ({ ...prev, [order.id]: false }));
-                                      if (issueKind === "problem" && canClearProblem) {
+                                      if (issueKind === "return" || (issueKind === "problem" && (canClearProblem || canHandToAdmin))) {
                                         setConfirmClearProblemByOrder((prev) => ({ ...prev, [order.id]: true }));
                                         return;
                                       }
@@ -2385,7 +2470,7 @@ export default function OrdersListPage() {
                                         : "border-gray-300 text-gray-700 hover:bg-red-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-red-500/10"
                                     }`}
                                   >
-                                    Проблема
+                                    Внимание
                                   </button>
                                 </div>
 
@@ -2467,14 +2552,32 @@ export default function OrdersListPage() {
                                 ) : null}
 
                                 {confirmIssued ? (
-                                  <div className="flex justify-end gap-2">
+                                  <div className="flex flex-col items-end gap-2">
+                                    {!isOrderIssuable(order.id) ? (
+                                      <div className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+                                        <span>Заказ не оплачен. Нельзя поставить «Выдано».</span>
+                                        <button
+                                          type="button"
+                                          disabled={!!financeStatusLoadingByOrder[order.id]}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void loadFinanceStatuses([order.id], true);
+                                          }}
+                                          className="shrink-0 rounded-md border border-red-300 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/15"
+                                        >
+                                          {financeStatusLoadingByOrder[order.id] ? "Проверяем..." : "Обновить статус"}
+                                        </button>
+                                      </div>
+                                    ) : null}
+                                    <div className="flex justify-end gap-2">
                                     <button
                                       type="button"
+                                      disabled={!isOrderIssuable(order.id)}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        void onSetDisplayStatus(order.id, "Выдано");
+                                        void onSetDisplayStatus(order.id, issuedDisplayStatusForOrderKind(order.order_kind));
                                       }}
-                                      className="rounded-lg border border-green-300 bg-green-100 px-3 py-1.5 text-sm text-green-700 dark:border-green-500/40 dark:bg-green-500/15 dark:text-green-300"
+                                      className="rounded-lg border border-green-300 bg-green-100 px-3 py-1.5 text-sm text-green-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-green-500/40 dark:bg-green-500/15 dark:text-green-300"
                                     >
                                       Подтвердить
                                     </button>
@@ -2488,20 +2591,22 @@ export default function OrdersListPage() {
                                     >
                                       Нет
                                     </button>
+                                    </div>
                                   </div>
                                 ) : null}
 
-                                {canClearIssue && confirmClearProblem ? (
+                                {(canClearIssue || canHandToAdmin) && confirmClearProblem ? (
                                   <div className="flex justify-end gap-2">
                                     <button
                                       type="button"
+                                      disabled={!!issueSavingByOrder[order.id]}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        void onClearProblem(order.id);
+                                        void (canHandToAdmin ? onHandToAdmin(order.id) : onClearProblem(order.id));
                                       }}
-                                      className="rounded-lg border border-blue-300 bg-blue-100 px-3 py-1.5 text-sm text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
+                                      className="rounded-lg border border-blue-300 bg-blue-100 px-3 py-1.5 text-sm text-blue-700 disabled:opacity-60 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
                                     >
-                                      {issueKind === "return" ? "Снять возврат" : "Снять проблему"}
+                                      {canHandToAdmin ? "Передать админу" : issueKind === "return" ? "Снять возврат" : "Закрыть вопрос"}
                                     </button>
                                     <button
                                       type="button"
@@ -2520,7 +2625,7 @@ export default function OrdersListPage() {
                                   <div className="flex justify-end">
                                     <div className="w-full max-w-[380px] rounded-lg border border-red-200 bg-white/80 p-3 dark:border-red-500/20 dark:bg-white/[0.03]">
                                       <div className="mb-2 text-sm font-medium text-gray-800 dark:text-white/90">
-                                        {issueDraftKind === "return" ? "Возврат" : "Описание проблемы"}
+                                        {issueDraftKind === "return" ? "Возврат" : "Комментарий"}
                                       </div>
                                       {issueDraftKind === "return" ? (
                                         <div className="mb-3 space-y-3">
@@ -2645,7 +2750,7 @@ export default function OrdersListPage() {
                                               : issueReturnType === "money"
                                               ? "Введите комментарий по возврату денег"
                                               : "Введите комментарий по возврату"
-                                            : "Опишите проблему"
+                                            : "Опишите, что случилось"
                                         }
                                         rows={3}
                                         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-800 outline-none focus:border-brand-500 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"

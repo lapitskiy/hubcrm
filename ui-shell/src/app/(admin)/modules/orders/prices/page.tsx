@@ -4,7 +4,7 @@ import Input from "@/components/form/input/InputField";
 import Label from "@/components/form/Label";
 import Button from "@/components/ui/button/Button";
 import { getGatewayBaseUrl } from "@/lib/gateway";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 type ServiceCategory = {
   id: string;
@@ -53,6 +53,9 @@ export default function OrdersPricesPage() {
   const [serviceObjects, setServiceObjects] = useState<ServiceObject[]>([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState("");
   const [selectedServiceObjectId, setSelectedServiceObjectId] = useState("");
+  const [serviceObjectQuery, setServiceObjectQuery] = useState("");
+  const [serviceObjectOptionsOpen, setServiceObjectOptionsOpen] = useState(false);
+  const serviceObjectBoxRef = useRef<HTMLDivElement | null>(null);
   const [items, setItems] = useState<RecommendedPriceRow[]>([]);
   const [draftByWorkTypeId, setDraftByWorkTypeId] = useState<Record<string, string>>({});
   const [loadingFilters, setLoadingFilters] = useState(false);
@@ -63,7 +66,7 @@ export default function OrdersPricesPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const loadCategories = async () => {
@@ -85,14 +88,16 @@ export default function OrdersPricesPage() {
     setSelectedCategoryId((prev) => (prev && data.some((item) => item.id === prev) ? prev : ""));
   };
 
-  const loadServiceObjects = async (categoryId: string) => {
+  const loadServiceObjects = async (categoryId: string, q: string = "") => {
     if (!categoryId) {
       setServiceObjects([]);
       setSelectedServiceObjectId("");
       return;
     }
     const resp = await fetch(
-      `${base}/orders/settings/service-objects?service_category_id=${encodeURIComponent(categoryId)}`,
+      `${base}/orders/settings/service-objects?service_category_id=${encodeURIComponent(
+        categoryId
+      )}&q=${encodeURIComponent(q)}&limit=50`,
       {
         cache: "no-store",
         headers: authHeaders(),
@@ -152,6 +157,8 @@ export default function OrdersPricesPage() {
       setSuccess(null);
       setItems([]);
       setDraftByWorkTypeId({});
+      setServiceObjectQuery("");
+      setServiceObjectOptionsOpen(false);
       try {
         await loadServiceObjects(selectedCategoryId);
       } catch (e: any) {
@@ -160,6 +167,16 @@ export default function OrdersPricesPage() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCategoryId]);
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (serviceObjectBoxRef.current && !serviceObjectBoxRef.current.contains(event.target as Node)) {
+        setServiceObjectOptionsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -176,6 +193,31 @@ export default function OrdersPricesPage() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCategoryId, selectedServiceObjectId]);
+
+  const onChangeServiceObjectQuery = async (value: string) => {
+    setServiceObjectQuery(value);
+    setSelectedServiceObjectId("");
+    if (!selectedCategoryId) return;
+    setError(null);
+    try {
+      await loadServiceObjects(selectedCategoryId, value);
+      setServiceObjectOptionsOpen(true);
+    } catch (e: any) {
+      setError(e?.message || "failed to load service objects");
+    }
+  };
+
+  const onSelectServiceObject = (item: ServiceObject) => {
+    setSelectedServiceObjectId(item.id);
+    setServiceObjectQuery(item.name);
+    setServiceObjectOptionsOpen(false);
+  };
+
+  const onClearServiceObject = () => {
+    setSelectedServiceObjectId("");
+    setServiceObjectQuery("");
+    setServiceObjectOptionsOpen(false);
+  };
 
   const onDraftChange = (workTypeId: string, value: string) => {
     setDraftByWorkTypeId((prev) => ({ ...prev, [workTypeId]: value }));
@@ -246,21 +288,56 @@ export default function OrdersPricesPage() {
               ))}
             </select>
           </div>
-          <div>
+          <div ref={serviceObjectBoxRef}>
             <Label>Объект ремонта</Label>
-            <select
-              className="h-11 w-full rounded-lg border border-gray-300 px-4 text-sm dark:border-gray-700 dark:bg-gray-900"
-              value={selectedServiceObjectId}
-              onChange={(e) => setSelectedServiceObjectId(e.target.value)}
-              disabled={!selectedCategoryId || !serviceObjects.length}
-            >
-              <option value="">Выберите объект ремонта</option>
-              {serviceObjects.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <input
+                value={serviceObjectQuery}
+                onChange={(e) => void onChangeServiceObjectQuery(e.target.value)}
+                onFocus={async () => {
+                  if (!selectedCategoryId) return;
+                  setError(null);
+                  try {
+                    await loadServiceObjects(selectedCategoryId, serviceObjectQuery);
+                    setServiceObjectOptionsOpen(true);
+                  } catch (e: any) {
+                    setError(e?.message || "failed to load service objects");
+                  }
+                }}
+                disabled={!selectedCategoryId}
+                placeholder="Введите объект ремонта для поиска"
+                className="h-11 w-full rounded-lg border border-gray-300 px-4 pr-10 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"
+              />
+              {serviceObjectQuery ? (
+                <button
+                  type="button"
+                  onClick={onClearServiceObject}
+                  className="absolute right-3 top-1/2 z-10 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-white/10 dark:hover:text-gray-200"
+                  aria-label="Очистить объект ремонта"
+                  title="Очистить"
+                >
+                  <span className="text-base leading-none">&times;</span>
+                </button>
+              ) : null}
+              {serviceObjectOptionsOpen && (
+                <div className="absolute z-20 mt-1 w-full rounded-lg border border-gray-200 bg-white shadow-theme-lg dark:border-gray-800 dark:bg-gray-900 max-h-56 overflow-auto">
+                  {!serviceObjects.length ? (
+                    <div className="px-3 py-2 text-sm text-gray-500 dark:text-gray-400">Ничего не найдено</div>
+                  ) : (
+                    serviceObjects.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => onSelectServiceObject(item)}
+                        className="w-full text-left px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-white/10"
+                      >
+                        {item.name}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
         {!isSuperadmin && !categories.length ? (
@@ -309,7 +386,7 @@ export default function OrdersPricesPage() {
                   <Input
                     type="number"
                     min="0"
-                    step="0.01"
+                    step={0.01}
                     value={draftByWorkTypeId[item.work_type_id] || ""}
                     onChange={(e: any) => onDraftChange(item.work_type_id, e.target.value)}
                     placeholder="Не задана"

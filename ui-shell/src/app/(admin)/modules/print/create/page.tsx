@@ -178,7 +178,7 @@ export default function PrintCreateFormPage() {
 
   const authHeaders = () => {
     const token = getToken();
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   };
 
   const editor = useEditor({
@@ -296,7 +296,7 @@ export default function PrintCreateFormPage() {
     }
     const url = window.prompt("URL изображения");
     if (!url) return;
-    editor.chain().focus().setImage({ src: url.trim(), width: "100%" }).run();
+    editor.chain().focus().setImage({ src: url.trim(), width: "100%" } as any).run();
   };
 
   const onPickImageFile = () => {
@@ -322,7 +322,7 @@ export default function PrintCreateFormPage() {
         setError("Не удалось прочитать изображение");
         return;
       }
-      editor.chain().focus().setImage({ src, width: "100%" }).run();
+      editor.chain().focus().setImage({ src, width: "100%" } as any).run();
     };
     reader.onerror = () => {
       setError("Ошибка чтения файла изображения");

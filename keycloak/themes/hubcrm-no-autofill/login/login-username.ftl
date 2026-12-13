@@ -30,7 +30,7 @@
 
                         <div class="${properties.kcFormGroupClass!}">
                             <#if realm.rememberMe && !usernameHidden??>
-                                <@field.checkbox name="rememberMe" label=msg("rememberMe") value=login.rememberMe?? />
+                                <@field.checkbox name="rememberMe" label=msg("rememberMe") value=true />
                             </#if>
                         </div>
 

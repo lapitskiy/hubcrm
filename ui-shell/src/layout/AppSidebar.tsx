@@ -127,6 +127,7 @@ const AppSidebar: React.FC = () => {
         subItems: [
           { name: "Учёт денег заказы", path: "/modules/finance/money" },
           { name: "Учёт денег скупка", path: "/modules/finance/money-skupka" },
+          ...(isAdmin ? [{ name: "Отчет", path: "/modules/finance/report" }] : []),
           { name: "Настройки", path: "/modules/finance/settings" },
         ],
       },
@@ -180,7 +181,13 @@ const AppSidebar: React.FC = () => {
           { name: "Графики смен", path: "/modules/staff/schedules" },
           { name: "Аналитика", path: "/modules/staff/analytics" },
           { name: "КПК", path: "/modules/staff" },
-          { name: "Нарушения", path: "/modules/staff/violations" },
+          {
+            name: "Нарушения",
+            children: [
+              { name: "Список", path: "/modules/staff/violations/list" },
+              { name: "Выдать", path: "/modules/staff/violations/issue" },
+            ],
+          },
           {
             name: "Уведомления",
             children: [
@@ -251,6 +258,11 @@ const AppSidebar: React.FC = () => {
         icon: <PlugInIcon />,
         subItems: [{ name: "Настройки", path: "/modules/settings" }],
       });
+      dynamicItems.push({
+        name: "Админка",
+        icon: <PieChartIcon />,
+        subItems: [{ name: "Проблемы", path: "/modules/admin/problems" }],
+      });
     }
 
     return dynamicItems;
@@ -264,7 +276,7 @@ const AppSidebar: React.FC = () => {
         const base = getGatewayBaseUrl();
         const token = getToken();
         setIsAdmin(hasAdminAccess(token));
-        const headers = token ? { authorization: `Bearer ${token}` } : {};
+        const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
 
         const [metaResp, socialSummaryResp, usersManageResp] = await Promise.all([
           fetch(`${base}/plugins/_meta?enabled_only=true`, { cache: "no-store", headers }).catch((e) => {
@@ -379,7 +391,7 @@ const AppSidebar: React.FC = () => {
             nav.path && (
               <Link
                 href={nav.path}
-                onClick={(event) => handleMenuLinkClick(event, nav.path)}
+                onClick={(event) => handleMenuLinkClick(event, nav.path as string)}
                 className={`menu-item group ${
                   isActive(nav.path) ? "menu-item-active" : "menu-item-inactive"
                 }`}
@@ -423,7 +435,7 @@ const AppSidebar: React.FC = () => {
                     {subItem.path ? (
                       <Link
                         href={subItem.path}
-                        onClick={(event) => handleMenuLinkClick(event, subItem.path)}
+                        onClick={(event) => handleMenuLinkClick(event, subItem.path as string)}
                         className={`menu-dropdown-item ${
                           isActive(subItem.path)
                             ? "menu-dropdown-item-selected"
@@ -599,6 +611,13 @@ const AppSidebar: React.FC = () => {
     (event: React.MouseEvent<HTMLAnchorElement>, path: string) => {
       if (!isActive(path)) return;
       event.preventDefault();
+      // На активном пункте без query — просто reload текущей страницы.
+      // Если в URL есть query (например, report_ids/open_report_id из блокирующего окна) —
+      // переходим на чистый path, а не reload того же URL с зависшим фильтром.
+      if (typeof window !== "undefined" && window.location.search) {
+        window.location.href = path;
+        return;
+      }
       window.location.reload();
     },
     [isActive]
@@ -614,13 +633,13 @@ const AppSidebar: React.FC = () => {
           nav.subItems.forEach((subItem) => {
             const hit =
               (subItem.path && isActive(subItem.path)) ||
-              subItem.children?.some((c) => isActive(c.path));
+              subItem.children?.some((c) => isActive(c.path || ""));
             if (hit) {
               setOpenSubmenu({
                 type: menuType as "main" | "others",
                 index,
               });
-              if (subItem.children?.some((c) => isActive(c.path))) {
+              if (subItem.children?.some((c) => isActive(c.path || ""))) {
                 const k = `${menuType}-${index}-${subItem.name}`;
                 setOpenSubItemChildren((prev) => ({ ...prev, [k]: true }));
               }

@@ -7,4 +7,5 @@ from uuid import UUID
 class ServiceCategory:
     id: UUID
     name: str
+    requires_jewelry_metrics: bool
     created_at: datetime

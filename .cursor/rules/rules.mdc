@@ -7,37 +7,23 @@ RULES FOR ASSISTANT (FLEXIBLE MODE):
 
 Весь вывод коротко
 
+
+после правок кода перезапускай ТОЛЬКО затронутые контейнеры:
+- python-сервисы (finance, orders-, accounting, contacts, documents, marketplaces, ai-memory, core-cases):
+  docker compose restart <service>   # код подхватывается при старте процесса, volume уже смонтирован
+- ui-shell:
+  docker exec meshcrm-ui-shell-1 npm run build && docker compose restart ui-shell
+  # next start отдаёт готовый бандл из .next, монтирование исходников не помогает
+- НЕ перезапускай без прямой необходимости: *-db, clickhouse, keycloak, gateway, ui-shell-https
+после рестарта проверь живым запросом (curl из контейнера), а не "наверное"
+
 Суть причины в конце очень коротко
 
 я сижу через ssh на ubuntu, и весь проект на докере, потому не надо предлагать компилить
 
-curl запросы если делаешь, то через докер, у меня все проекты в контейнерах
+код не правь, пока я не скажу кодовое слово - go
 
-названия контейнеров которые я испорльзую
-  clickhouse
-  keycloak-db
-  keycloak
-  keycloak-https
-  cases-db
-  registry-db
-  accounting-db
-  documents-db
-  contacts-db
-  orders-db
-  ai-memory-db
-  marketplaces-db
-  core-cases
-  plugin-registry
-  accounting
-  documents
-  contacts
-  orders-
-  ai-memory
-  marketplaces
-  analytics-consumer:
-  gateway
-  ui-shell:
-  ui-shell-https
+curl запросы если делаешь, то через докер, у меня все проекты в контейнерах
 
 перезапускай нужные контейнеры сам после внесения правок
 

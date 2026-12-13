@@ -1421,6 +1421,7 @@ def _compose_ozon_finance_response(
     stop_date: datetime.date,
     source: str,
     refreshed_at: str | None = None,
+    lifetime_totals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summed_totals: dict[str, Any] = {}
     for offer_id, entries in report.items():
@@ -1469,8 +1470,37 @@ def _compose_ozon_finance_response(
         "report": sorted_report,
         "summed_totals": summed_totals,
         "all_totals": all_totals,
+        "lifetime_totals": lifetime_totals or all_totals,
         "header_data": header_data,
     }
+
+
+def _finance_lifetime_totals(user_uuid_val: uuid.UUID, table_name: str) -> dict[str, Any]:
+    if table_name not in {"ozon_finance_operations_cache", "wb_finance_operations_cache"}:
+        raise HTTPException(status_code=500, detail="invalid finance cache table")
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+              COALESCE(SUM(payoff), 0),
+              COALESCE(SUM(net_profit), 0),
+              COALESCE(SUM(posttax_profit), 0),
+              COALESCE(SUM(quantity), 0),
+              COALESCE(SUM(CASE WHEN payoff < 0 THEN ABS(payoff) ELSE 0 END), 0)
+            FROM {table_name}
+            WHERE user_uuid=%s
+            """,
+            (user_uuid_val,),
+        )
+        row = cur.fetchone() or (0, 0, 0, 0, 0)
+    raw = {
+        "all_total_price_sum": int(row[0] or 0),
+        "all_net_profit_sum": int(row[1] or 0),
+        "all_posttax_profit_sum": int(row[2] or 0),
+        "all_quantity": int(row[3] or 0),
+        "all_return_total": int(row[4] or 0),
+    }
+    return {k: f"{v:,}" for k, v in raw.items()}
 
 
 def _build_ozon_finance_report_from_api(
@@ -2976,20 +3006,24 @@ def ozon_finances(
         ozon_hdrs = _ozon_headers(user_uuid_val)
         report = _build_ozon_finance_report_from_api(user_uuid_val, ozon_hdrs, start_date, stop_date)
         _save_ozon_finance_cache(user_uuid_val, months_ago, report)
+        lifetime_totals = _finance_lifetime_totals(user_uuid_val, "ozon_finance_operations_cache")
         return _compose_ozon_finance_response(
             report=report,
             start_date=start_date,
             stop_date=stop_date,
             source="live",
             refreshed_at=datetime.datetime.utcnow().isoformat(),
+            lifetime_totals=lifetime_totals,
         )
     report, refreshed_at = _load_ozon_finance_cache(user_uuid_val, months_ago)
+    lifetime_totals = _finance_lifetime_totals(user_uuid_val, "ozon_finance_operations_cache")
     return _compose_ozon_finance_response(
         report=report,
         start_date=start_date,
         stop_date=stop_date,
         source="cache",
         refreshed_at=refreshed_at,
+        lifetime_totals=lifetime_totals,
     )
 
 
@@ -3006,20 +3040,24 @@ def wb_finances(
         wb_hdrs = _wb_headers(user_uuid_val)
         report = _build_wb_finance_report_from_api(user_uuid_val, wb_hdrs, start_date, stop_date)
         _save_wb_finance_cache(user_uuid_val, months_ago, report)
+        lifetime_totals = _finance_lifetime_totals(user_uuid_val, "wb_finance_operations_cache")
         return _compose_ozon_finance_response(
             report=report,
             start_date=start_date,
             stop_date=stop_date,
             source="live",
             refreshed_at=datetime.datetime.utcnow().isoformat(),
+            lifetime_totals=lifetime_totals,
         )
     report, refreshed_at = _load_wb_finance_cache(user_uuid_val, months_ago)
+    lifetime_totals = _finance_lifetime_totals(user_uuid_val, "wb_finance_operations_cache")
     return _compose_ozon_finance_response(
         report=report,
         start_date=start_date,
         stop_date=stop_date,
         source="cache",
         refreshed_at=refreshed_at,
+        lifetime_totals=lifetime_totals,
     )
 
 

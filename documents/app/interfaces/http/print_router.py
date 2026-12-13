@@ -107,6 +107,39 @@ class PrintCategoryOut(BaseModel):
     updated_at: datetime
 
 
+# Реестр сценариев автопечати. Ключ — стабильный идентификатор точки в коде,
+# где может сработать автопечать; label — то, что видит пользователь в настройках.
+# Для экранов со вручную нажимаемой кнопкой «Печать» заведено по 2 слота (.1/.2),
+# чтобы на экране можно было назначить до двух форм без выпадающего списка.
+PRINT_SCENARIOS: list[tuple[str, str]] = [
+    ("orders.on_create", "Заказы: при создании заказа"),
+    ("orders.list.1", "Заказы: кнопка печати 1 в списке"),
+    ("orders.list.2", "Заказы: кнопка печати 2 в списке"),
+    ("orders.report.list.1", "Отчёты: кнопка печати 1 в списке"),
+    ("orders.report.list.2", "Отчёты: кнопка печати 2 в списке"),
+    ("skupka.list.1", "Скупка: кнопка печати 1 в списке"),
+    ("skupka.list.2", "Скупка: кнопка печати 2 в списке"),
+]
+
+
+class PrintScenarioBindingOut(BaseModel):
+    scenario_key: str
+    label: str
+    form_id: UUID | None = None
+    form_title: str = ""
+    qz_enabled: bool = False
+    updated_at: datetime | None = None
+
+
+class PrintScenarioBindingSetIn(BaseModel):
+    form_id: UUID
+
+
+class PrintScenarioResolveOut(BaseModel):
+    scenario_key: str
+    form_id: UUID | None = None
+
+
 def _user_uuid_from_headers(request: Request) -> str | None:
     value = str(request.headers.get("x-user-uuid", "")).strip()
     return value or None
@@ -511,6 +544,135 @@ def delete_form(form_id: UUID) -> dict:
         if not deleted:
             raise HTTPException(status_code=404, detail="form not found")
         return {"status": "deleted", "id": str(form_id)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _scenario_label(scenario_key: str) -> str:
+    for key, label in PRINT_SCENARIOS:
+        if key == scenario_key:
+            return label
+    raise HTTPException(status_code=404, detail=f"unknown scenario_key: {scenario_key}")
+
+
+@router.get("/scenario-bindings", response_model=list[PrintScenarioBindingOut])
+def list_scenario_bindings() -> list[PrintScenarioBindingOut]:
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT b.scenario_key, b.form_id, f.title, b.updated_at, f.qz_enabled
+                FROM print_scenario_bindings b
+                JOIN print_forms f ON f.id = b.form_id
+                """
+            )
+            rows = {str(r[0]): r for r in cur.fetchall()}
+        out: list[PrintScenarioBindingOut] = []
+        for key, label in PRINT_SCENARIOS:
+            row = rows.get(key)
+            if row is None:
+                out.append(PrintScenarioBindingOut(scenario_key=key, label=label))
+            else:
+                out.append(
+                    PrintScenarioBindingOut(
+                        scenario_key=key,
+                        label=label,
+                        form_id=UUID(str(row[1])),
+                        form_title=row[2] or "",
+                        qz_enabled=bool(row[4]),
+                        updated_at=row[3],
+                    )
+                )
+        return out
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@router.get("/scenario-bindings/{scenario_key}/resolve", response_model=PrintScenarioResolveOut)
+def resolve_scenario_binding(scenario_key: str) -> PrintScenarioResolveOut:
+    _scenario_label(scenario_key)
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT form_id FROM print_scenario_bindings WHERE scenario_key=%s",
+                (scenario_key,),
+            )
+            row = cur.fetchone()
+        return PrintScenarioResolveOut(
+            scenario_key=scenario_key,
+            form_id=UUID(str(row[0])) if row else None,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@router.put("/scenario-bindings/{scenario_key}", response_model=PrintScenarioBindingOut)
+def set_scenario_binding(scenario_key: str, body: PrintScenarioBindingSetIn) -> PrintScenarioBindingOut:
+    label = _scenario_label(scenario_key)
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT title, qz_enabled FROM print_forms WHERE id=%s",
+                (str(body.form_id),),
+            )
+            form_row = cur.fetchone()
+            if not form_row:
+                raise HTTPException(status_code=404, detail="form not found")
+            cur.execute(
+                """
+                INSERT INTO print_scenario_bindings (scenario_key, form_id, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (scenario_key) DO UPDATE SET form_id=EXCLUDED.form_id, updated_at=NOW()
+                RETURNING updated_at
+                """,
+                (scenario_key, str(body.form_id)),
+            )
+            updated_at = cur.fetchone()[0]
+        return PrintScenarioBindingOut(
+            scenario_key=scenario_key,
+            label=label,
+            form_id=body.form_id,
+            form_title=form_row[0] or "",
+            qz_enabled=bool(form_row[1]),
+            updated_at=updated_at,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@router.delete("/scenario-bindings/{scenario_key}")
+def clear_scenario_binding(scenario_key: str) -> dict:
+    _scenario_label(scenario_key)
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM print_scenario_bindings WHERE scenario_key=%s", (scenario_key,))
+        return {"status": "cleared", "scenario_key": scenario_key}
     except HTTPException:
         raise
     except Exception as exc:

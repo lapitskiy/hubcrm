@@ -5,14 +5,6 @@ import { DropdownItem } from "../ui/dropdown/DropdownItem";
 import { getGatewayBaseUrl } from "@/lib/gateway";
 import { getKeycloak } from "@/lib/keycloak";
 
-type ProblemReminderItem = {
-  order_id: string;
-  order_number: number | null;
-  serial_model: string;
-  problem_since: string;
-  days_overdue: number;
-};
-
 type SupplyReminderItem = {
   supply_request_id: string;
   order_id: string;
@@ -30,16 +22,49 @@ type CallbackReminderItem = {
   callback_date: string;
 };
 
+type StaffViolationKpkPoint = {
+  id: string;
+  chapter_no: number;
+  article_no: number;
+  point_no: number;
+  description: string;
+};
+
+type StaffViolationItem = {
+  id: string;
+  comment: string;
+  created_at: string;
+  kpk_chapter_no: number | null;
+  kpk_article_no: number | null;
+  kpk_point_no: number | null;
+  kpk_point_description: string | null;
+  kpk_points: StaffViolationKpkPoint[];
+};
+
+type StaffViolationSummary = {
+  total_count: number;
+  month_count: number;
+  violations: StaffViolationItem[];
+};
+
+type OrderFeedNotificationItem = {
+  id: string;
+  order_id: string;
+  order_number: number | null;
+  serial_model: string;
+  event_kind: "status" | "issue" | "comment" | "photo" | "supply_reminder";
+  title: string;
+  body: string;
+  actor_name: string;
+  created_at: string;
+  read_at?: string | null;
+};
+
+type OrderFeedReminderItem = Omit<OrderFeedNotificationItem, "event_kind"> & {
+  event_kind: "status" | "issue" | "comment" | "photo";
+};
+
 type ReminderItem =
-  | {
-      kind: "problem";
-      id: string;
-      order_id: string;
-      order_number: number | null;
-      serial_model: string;
-      created_at: string;
-      days_overdue: number;
-    }
   | {
       kind: "supply";
       id: string;
@@ -57,12 +82,34 @@ type ReminderItem =
       serial_model: string;
       created_at: string;
       days_overdue: number;
+    }
+  | {
+      kind: "staff_violation";
+      id: string;
+      comment: string;
+      created_at: string;
+      kpk_chapter_no: number | null;
+      kpk_article_no: number | null;
+      kpk_point_no: number | null;
+      kpk_point_description: string | null;
+      kpk_points: StaffViolationKpkPoint[];
+    }
+  | {
+      kind: "order_feed";
+      id: string;
+      order_id: string;
+      order_number: number | null;
+      serial_model: string;
+      event_kind: "status" | "issue" | "comment" | "photo";
+      title: string;
+      body: string;
+      actor_name: string;
+      created_at: string;
     };
 
 export default function NotificationDropdown() {
   const base = useMemo(() => getGatewayBaseUrl(), []);
   const [isOpen, setIsOpen] = useState(false);
-  const [hasSeen, setHasSeen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [items, setItems] = useState<ReminderItem[]>([]);
@@ -93,7 +140,7 @@ export default function NotificationDropdown() {
         // Keep empty token; request may fail with 401.
       }
     }
-    return token ? { authorization: `Bearer ${token}` } : {};
+    return (token ? { authorization: `Bearer ${token}` } : {}) as Record<string, string>;
   }, [getToken]);
 
   const loadReminders = useCallback(async () => {
@@ -101,12 +148,8 @@ export default function NotificationDropdown() {
     setError("");
     try {
       const headers = await authHeaders();
-      const [problemResp, supplyResp, callbackResp] = await Promise.all([
-        fetch(`${base}/orders/orders/problem-reminders?limit=20`, {
-          cache: "no-store",
-          headers,
-        }),
-        fetch(`${base}/orders/supply/reminders?limit=20`, {
+      const [supplyResp, callbackResp, staffViolationResp, orderFeedResp] = await Promise.all([
+        fetch(`${base}/orders/supply/reminders?limit=20&unread_only=true`, {
           cache: "no-store",
           headers,
         }),
@@ -114,11 +157,15 @@ export default function NotificationDropdown() {
           cache: "no-store",
           headers,
         }),
+        fetch(`${base}/staff/staff/violations/me/summary?limit=20`, {
+          cache: "no-store",
+          headers,
+        }),
+        fetch(`${base}/orders/orders/feed-notifications/me?limit=20&unread_only=true`, {
+          cache: "no-store",
+          headers,
+        }),
       ]);
-      if (!problemResp.ok) {
-        const body = await problemResp.text().catch(() => "");
-        throw new Error(`Не удалось загрузить напоминания по заказам: ${problemResp.status} ${body}`);
-      }
       if (!supplyResp.ok) {
         const body = await supplyResp.text().catch(() => "");
         throw new Error(`Не удалось загрузить напоминания по снабжению: ${supplyResp.status} ${body}`);
@@ -127,19 +174,33 @@ export default function NotificationDropdown() {
         const body = await callbackResp.text().catch(() => "");
         throw new Error(`Не удалось загрузить напоминания по звонкам: ${callbackResp.status} ${body}`);
       }
-      const problemPayload = (await problemResp.json()) as ProblemReminderItem[];
+      if (!staffViolationResp.ok) {
+        const body = await staffViolationResp.text().catch(() => "");
+        throw new Error(`Не удалось загрузить предупреждения: ${staffViolationResp.status} ${body}`);
+      }
+      if (!orderFeedResp.ok) {
+        const body = await orderFeedResp.text().catch(() => "");
+        throw new Error(`Не удалось загрузить уведомления ленты: ${orderFeedResp.status} ${body}`);
+      }
       const supplyPayload = (await supplyResp.json()) as SupplyReminderItem[];
       const callbackPayload = (await callbackResp.json()) as CallbackReminderItem[];
+      const staffViolationPayload = (await staffViolationResp.json()) as StaffViolationSummary;
+      const orderFeedPayload = (await orderFeedResp.json()) as OrderFeedNotificationItem[];
       const nextItems: ReminderItem[] = [
-        ...(Array.isArray(problemPayload)
-          ? problemPayload.map((item) => ({
-              kind: "problem" as const,
-              id: item.order_id,
+        ...(Array.isArray(orderFeedPayload)
+          ? orderFeedPayload
+              .filter((item): item is OrderFeedReminderItem => item.event_kind !== "supply_reminder")
+              .map((item) => ({
+              kind: "order_feed" as const,
+              id: item.id,
               order_id: item.order_id,
               order_number: item.order_number,
               serial_model: item.serial_model,
-              created_at: item.problem_since,
-              days_overdue: item.days_overdue,
+              event_kind: item.event_kind,
+              title: item.title,
+              body: item.body,
+              actor_name: item.actor_name,
+              created_at: item.created_at,
             }))
           : []),
         ...(Array.isArray(supplyPayload)
@@ -164,7 +225,20 @@ export default function NotificationDropdown() {
               days_overdue: Math.max(0, Math.floor((Date.now() - new Date(`${item.callback_date}T00:00:00`).getTime()) / 86400000)),
             }))
           : []),
-      ].sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+        ...(Array.isArray(staffViolationPayload?.violations)
+          ? staffViolationPayload.violations.map((item) => ({
+              kind: "staff_violation" as const,
+              id: item.id,
+              comment: item.comment,
+              created_at: item.created_at,
+              kpk_chapter_no: item.kpk_chapter_no,
+              kpk_article_no: item.kpk_article_no,
+              kpk_point_no: item.kpk_point_no,
+              kpk_point_description: item.kpk_point_description,
+              kpk_points: item.kpk_points,
+            }))
+          : []),
+      ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
       setItems(nextItems);
     } catch (e: any) {
       setItems([]);
@@ -192,10 +266,9 @@ export default function NotificationDropdown() {
 
   const handleClick = () => {
     toggleDropdown();
-    setHasSeen(true);
   };
 
-  const notifying = items.length > 0 && !hasSeen;
+  const notifying = items.length > 0;
 
   const formatDays = (days: number) => {
     if (days % 10 === 1 && days % 100 !== 11) return `${days} день`;
@@ -204,6 +277,12 @@ export default function NotificationDropdown() {
   };
 
   const buildHref = (item: ReminderItem) => {
+    if (item.kind === "staff_violation") {
+      return "/";
+    }
+    if (item.kind === "order_feed") {
+      return `/modules/orders/list?order_ids=${encodeURIComponent(item.order_id)}&open_order_id=${encodeURIComponent(item.order_id)}`;
+    }
     const query = String(item.order_number ?? "").trim() || item.serial_model || "";
     if (item.kind === "supply") {
       return `/modules/orders/supply/list?search=${encodeURIComponent(query)}&open_supply_id=${encodeURIComponent(item.id)}`;
@@ -211,7 +290,44 @@ export default function NotificationDropdown() {
     if (item.kind === "callback") {
       return `/modules/orders/list?order_ids=${encodeURIComponent(item.order_id)}&open_order_id=${encodeURIComponent(item.order_id)}`;
     }
-    return `/modules/orders/list?search=${encodeURIComponent(query)}&open_order_id=${encodeURIComponent(item.order_id)}`;
+  };
+
+  const markOrderFeedRead = async (item: Extract<ReminderItem, { kind: "order_feed" }>) => {
+    window.open(buildHref(item), "_blank", "noopener,noreferrer");
+    closeDropdown();
+    setItems((prev) => prev.filter((entry) => !(entry.kind === "order_feed" && entry.id === item.id)));
+    try {
+      const headers = await authHeaders();
+      await fetch(`${base}/orders/orders/feed-notifications/read`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({ id: item.id }),
+      });
+    } catch {
+      void loadReminders();
+    }
+  };
+
+  const markSupplyReminderRead = async (item: Extract<ReminderItem, { kind: "supply" }>) => {
+    window.open(buildHref(item), "_blank", "noopener,noreferrer");
+    closeDropdown();
+    setItems((prev) => prev.filter((entry) => !(entry.kind === "supply" && entry.id === item.id)));
+    try {
+      const headers = await authHeaders();
+      await fetch(`${base}/orders/supply/reminders/read`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({ id: item.id }),
+      });
+    } catch {
+      void loadReminders();
+    }
   };
 
   return (
@@ -283,40 +399,96 @@ export default function NotificationDropdown() {
           ) : (
             items.map((item) => (
               <li key={`${item.kind}-${item.id}`}>
-                <DropdownItem
-                  tag="a"
-                  href={buildHref(item)}
-                  onItemClick={closeDropdown}
-                  className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-                >
-                  <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-red-100 text-sm font-semibold text-red-700 dark:bg-red-500/15 dark:text-red-300">
+                {item.kind === "order_feed" ? (
+                  <DropdownItem
+                    onClick={() => void markOrderFeedRead(item)}
+                    className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+                  >
+                    <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-600 dark:bg-brand-500/15 dark:text-brand-300">
+                      i
+                    </span>
+                    <span className="block min-w-0">
+                      <span className="mb-1.5 block text-theme-sm text-gray-500 dark:text-gray-400">
+                        <span className="font-medium text-gray-800 dark:text-white/90">
+                          {item.order_number ? `Заказ #${item.order_number}` : "Заказ без номера"}
+                        </span>
+                        <span>{`: ${item.title}`}</span>
+                      </span>
+                      <span className="line-clamp-2 text-theme-xs text-gray-500 dark:text-gray-400">
+                        {item.body || item.actor_name || item.serial_model || "Новое событие в ленте"}
+                      </span>
+                    </span>
+                  </DropdownItem>
+                ) : item.kind === "supply" ? (
+                  <DropdownItem
+                    onClick={() => void markSupplyReminderRead(item)}
+                    className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+                  >
+                    <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-red-100 text-sm font-semibold text-red-700 dark:bg-red-500/15 dark:text-red-300">
+                      !
+                    </span>
+                    <span className="block min-w-0">
+                      <span className="mb-1.5 block text-theme-sm text-gray-500 dark:text-gray-400">
+                        <span className="font-medium text-gray-800 dark:text-white/90">
+                          {item.order_number ? `Снабжение по заказу #${item.order_number}` : "Заявка снабжения"}
+                        </span>
+                        <span> не закрыта уже </span>
+                        <span className="font-medium text-red-700 dark:text-red-300">{formatDays(item.days_overdue)}</span>
+                      </span>
+                      <span className="flex flex-wrap items-center gap-2 text-theme-xs text-gray-500 dark:text-gray-400">
+                        <span>{item.serial_model || "Без модели"}</span>
+                        <span className="h-1 w-1 rounded-full bg-gray-400"></span>
+                        <span>c {new Date(item.created_at).toLocaleDateString("ru-RU")}</span>
+                      </span>
+                    </span>
+                  </DropdownItem>
+                ) : (
+                  <DropdownItem
+                    tag="a"
+                    href={buildHref(item)}
+                    onItemClick={closeDropdown}
+                    className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+                  >
+                  <span className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold ${
+                    item.kind === "staff_violation"
+                      ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-500/15 dark:text-yellow-300"
+                      : "bg-red-100 text-red-700 dark:bg-red-500/15 dark:text-red-300"
+                  }`}>
                     !
                   </span>
                   <span className="block min-w-0">
-                    <span className="mb-1.5 block text-theme-sm text-gray-500 dark:text-gray-400">
-                      <span className="font-medium text-gray-800 dark:text-white/90">
-                        {item.kind === "supply"
-                          ? item.order_number
-                            ? `Снабжение по заказу #${item.order_number}`
-                            : "Заявка снабжения"
-                          : item.kind === "callback"
-                          ? item.order_number
-                            ? `Отзвон по заказу #${item.order_number}`
-                            : "Отзвон по заказу"
-                          : item.order_number
-                          ? `Заказ #${item.order_number}`
-                          : "Заказ без номера"}
+                    {item.kind === "staff_violation" ? (
+                      <span className="mb-1.5 block text-theme-sm text-gray-500 dark:text-gray-400">
+                        <span className="font-medium text-gray-800 dark:text-white/90">
+                          Подтверждено предупреждение
+                        </span>
+                        <span>{item.comment ? `: ${item.comment}` : ""}</span>
                       </span>
-                      <span>{item.kind === "supply" ? " не закрыта уже " : item.kind === "callback" ? " просрочен на " : " требует внимания уже "}</span>
+                    ) : (
+                      <span className="mb-1.5 block text-theme-sm text-gray-500 dark:text-gray-400">
+                      <span className="font-medium text-gray-800 dark:text-white/90">
+                        {item.order_number ? `Отзвон по заказу #${item.order_number}` : "Отзвон по заказу"}
+                      </span>
+                      <span> просрочен на </span>
                       <span className="font-medium text-red-700 dark:text-red-300">{formatDays(item.days_overdue)}</span>
                     </span>
+                    )}
                     <span className="flex flex-wrap items-center gap-2 text-theme-xs text-gray-500 dark:text-gray-400">
-                      <span>{item.serial_model || "Без модели"}</span>
+                      <span>
+                        {item.kind === "staff_violation"
+                          ? item.kpk_points.length
+                            ? item.kpk_points
+                                .map(point => `глава ${point.chapter_no}, статья ${point.article_no}, пункт ${point.point_no}`)
+                                .join("; ")
+                            : "Без пункта КПК"
+                          : item.serial_model || "Без модели"}
+                      </span>
                       <span className="h-1 w-1 rounded-full bg-gray-400"></span>
                       <span>c {new Date(item.created_at).toLocaleDateString("ru-RU")}</span>
                     </span>
                   </span>
-                </DropdownItem>
+                  </DropdownItem>
+                )}
               </li>
             ))
           )}
